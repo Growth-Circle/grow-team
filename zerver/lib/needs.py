@@ -838,7 +838,7 @@ def _reply_id(recipient_id: int, topic_key: str) -> str:
     return f"reply:{recipient_id}:{digest}"
 
 
-def _last_own_message_ids(
+def last_own_message_ids(
     actor: UserProfile, topics: set[tuple[int, str]]
 ) -> dict[tuple[int, str], int]:
     """The id of the actor's newest message in each given (channel
@@ -945,7 +945,7 @@ def _open_replies(actor: UserProfile) -> list[NeedItem]:
         )
     if not by_topic:
         return []
-    last_own = _last_own_message_ids(actor, set(by_topic))
+    last_own = last_own_message_ids(actor, set(by_topic))
     new_by_topic = {
         key: new_messages
         for key, messages in by_topic.items()
