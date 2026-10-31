@@ -291,6 +291,109 @@ sudo rm /etc/systemd/system/grow-team-task-reminders.service   /etc/systemd/syst
 sudo systemctl daemon-reload
 ```
 
+### Webhook aktivitas
+
+Sanji bisa mengirim aktivitas **satu anggota** ke sebuah URL, supaya asisten AI-nya menerima notifikasi seketika, bukan lewat polling.
+Fitur ini mati selama `SANJI_ACTIVITY_WEBHOOK_USER_ID` atau `SANJI_ACTIVITY_WEBHOOK_URL` kosong: tidak ada baris outbox dan tidak ada request keluar.
+
+Event yang dikirim untuk anggota itu, tidak pernah untuk pesan atau aksi miliknya sendiri:
+
+| `event` | Kondisi |
+| --- | --- |
+| `mention` | Di-mention di channel mana pun. `@all` dan `@topic` ikut, ditandai `"wildcard": true`. |
+| `dm` | Menerima DM 1:1 atau grup. DM dari Notification Bot tidak dikirim: notifikasi card sudah punya event sendiri, dan pengingat pagi serta pemberitahuan kegagalan webhook bukan orang yang menulis. |
+| `task_assigned` | Card diserahkan ke anggota itu. |
+| `card_mention` | Di-mention di catatan card. |
+| `reply` | Pesan baru dari manusia (bukan bot) di topik yang di-follow, setelah pesan terakhir anggota itu di topik tersebut, dan bukan mention. Aturannya sama dengan tab **Balasan**. |
+
+Body mengikuti `sanji-webhook-spec.md` §3 dengan satu tambahan, `wildcard` (boolean).
+`content` adalah teks polos maksimal 2000 karakter, `created_at` memakai zona Asia/Jakarta (`+07:00`), dan `url` adalah link absolut ke pesan atau `#tasks/<id>`.
+Satu event dikirim sekali. Card memakai id notifikasinya, jadi dua catatan yang me-mention anggota itu di satu card adalah dua event.
+
+Cara kerja: pesan atau card yang di-commit menulis satu baris `ActivityWebhookDelivery`, lalu worker `deferred_work` langsung mengirimnya (timeout 10 detik, lewat Smokescreen seperti request keluar Zulip lainnya, tanpa mengikuti redirect).
+Bila respons bukan 2xx atau timeout, `manage.py send_activity_webhooks` mengulang 5 detik, 30 detik, dan 2 menit setelah percobaan sebelumnya.
+Perintah itu dijalankan timer host tiap ±15 detik, jadi ulangan bisa terlambat sampai satu putaran timer.
+Setelah percobaan keempat gagal, status menjadi `failed` dan Notification Bot mengirim satu DM ke anggota itu, paling banyak satu kali per jam.
+Kegagalan di jalur ini hanya dicatat di log; pengiriman pesan dan penyimpanan card tidak pernah gagal karenanya.
+
+#### Setting
+
+| Setting | Keterangan |
+| --- | --- |
+| `SETTING_SANJI_ACTIVITY_WEBHOOK_USER_ID` | Id user anggota. Isi di salinan server `compose.override.yaml` atau `/etc/grow-team/zulip-settings.env`, bukan di Git. |
+| `SETTING_SANJI_ACTIVITY_WEBHOOK_URL` | URL tujuan, mis. `https://webhook.example.test/<path>`. Tempat isinya sama. |
+| `SETTING_SANJI_ACTIVITY_WEBHOOK_AUTH_FILE` | Sudah ada di `compose.override.yaml`: `/run/secrets/zulip__activity_webhook_auth`. |
+
+Header `Authorization` adalah isi file `/etc/grow-team/secrets/ari-webhook-auth` di server, dibaca ulang pada setiap pengiriman (spasi di ujung dibuang).
+Nilainya tidak pernah masuk Git, log, tabel, atau teks error. Yang disimpan untuk kegagalan hanya kode status atau nama kelas error.
+Compose mempertahankan izin file sumber, jadi file itu harus bisa dibaca user `zulip` di dalam container:
+
+```bash
+uid=$(sudo /opt/grow-team/deploy/compose.sh exec -T zulip id -u zulip)
+sudo chown "$uid":root /etc/grow-team/secrets/ari-webhook-auth
+sudo chmod 0400 /etc/grow-team/secrets/ari-webhook-auth
+```
+
+#### Pasang
+
+Pasang setelah rilis dengan migrasi `0849` berjalan. File secret harus sudah ada sebelum `compose up`, karena Compose gagal memasang secret yang filenya tidak ada.
+
+```bash
+# 1. Setting. Tambahkan dua baris ini ke environment zulip di /opt/grow-team/deploy/compose.override.yaml
+#    (atau ke /etc/grow-team/zulip-settings.env tanpa tanda kutip), lalu buat ulang container:
+#      SETTING_SANJI_ACTIVITY_WEBHOOK_USER_ID: "<id user>"
+#      SETTING_SANJI_ACTIVITY_WEBHOOK_URL: "<url webhook>"
+sudo /opt/grow-team/deploy/compose.sh config --quiet
+sudo /opt/grow-team/deploy/compose.sh up -d --no-deps --no-build --wait --wait-timeout 300 zulip
+# 2. Timer ulangan.
+sudo install -m 0755 deploy/grow-team/send-activity-webhooks.sh /opt/grow-team/deploy/
+sudo install -m 0644 deploy/grow-team/systemd/grow-team-activity-webhooks.service   deploy/grow-team/systemd/grow-team-activity-webhooks.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now grow-team-activity-webhooks.timer
+systemctl list-timers grow-team-activity-webhooks.timer
+```
+
+Smoke: minta anggota itu di-mention di topik uji, lalu periksa baris outbox terakhir (tanpa isi payload):
+
+```bash
+sudo /opt/grow-team/deploy/compose.sh exec -T --user zulip zulip /home/zulip/deployments/current/manage.py shell -c \
+  "from zerver.models import ActivityWebhookDelivery as D; [print(d.id, d.event, d.status, d.attempts, d.last_status_code, d.last_error) for d in D.objects.order_by('-id')[:5]]"
+```
+
+Harapannya satu baris `sent` dengan `last_status_code` 2xx dalam beberapa detik. Dua mention pada pesan yang sama tetap satu baris.
+
+#### Mengganti token
+
+Tulis ulang file secret, pastikan izinnya masih dibaca user `zulip`, lalu buat ulang container supaya mount secret baru terbaca.
+Nilai dibaca pada setiap pengiriman, jadi tidak ada cache yang perlu dikosongkan.
+
+```bash
+sudo install -m 0400 -o "$uid" -g root /dev/stdin /etc/grow-team/secrets/ari-webhook-auth   # tempel header baru lalu Ctrl-D
+sudo /opt/grow-team/deploy/compose.sh up -d --no-deps --no-build --force-recreate --wait --wait-timeout 300 zulip
+```
+
+#### Log
+
+Log aplikasi ada di volume `zulip-logs` (lihat [Log Zulip persisten](#log-zulip-persisten)), dengan logger `zerver.lib.activity_webhook`.
+Satu baris per pengiriman: `delivery <id> (<event>) sent` atau `failed on try N of 4: <alasan>`.
+Alasannya `HTTP <kode>`, nama kelas error seperti `ReadTimeout`, atau `The authorization file could not be read.`
+
+```bash
+sudo /opt/grow-team/deploy/compose.sh exec -T zulip sh -c 'grep -h activity_webhook /var/log/zulip/*.log | tail -20'
+journalctl -u grow-team-activity-webhooks.service --since '15 min ago'
+```
+
+#### Rollback
+
+Tanpa mengubah kode: kosongkan `SETTING_SANJI_ACTIVITY_WEBHOOK_URL` (atau user id), buat ulang container zulip, dan matikan timer.
+Fitur berhenti total; baris outbox yang masih `pending` tidak dikirim. Tabel `ActivityWebhookDelivery` boleh tetap ada.
+
+```bash
+sudo systemctl disable --now grow-team-activity-webhooks.timer
+sudo rm /etc/systemd/system/grow-team-activity-webhooks.service /etc/systemd/system/grow-team-activity-webhooks.timer /opt/grow-team/deploy/send-activity-webhooks.sh
+sudo systemctl daemon-reload
+```
+
 ### Rutinitas terjadwal
 
 `grow-team-routines.timer` berjalan tiap menit dan menjalankan `run_scheduled_routines`.

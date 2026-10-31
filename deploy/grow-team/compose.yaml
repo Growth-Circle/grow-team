@@ -88,6 +88,7 @@ services:
       - zulip__redis_password
       - zulip__secret_key
       - zulip__email_password
+      - zulip__activity_webhook_auth
     environment:
       # Default hostnames; configure your application in compose.override.yaml
       SETTING_REMOTE_POSTGRES_HOST: "database"

@@ -38,6 +38,7 @@ services:
       ZULIP_AUTH_BACKENDS: EmailAuthBackend
       LINK_SETTINGS_TO_DATA: "True"
       SETTING_AGENT_ARTIFACT_ROOT: /data/agent-artifacts
+      SETTING_SANJI_ACTIVITY_WEBHOOK_AUTH_FILE: /run/secrets/zulip__activity_webhook_auth
     env_file:
       - /etc/grow-team/zulip-settings.env
     volumes:
@@ -56,3 +57,5 @@ secrets:
     file: /etc/grow-team/secrets/django
   zulip__email_password:
     file: /etc/grow-team/secrets/email
+  zulip__activity_webhook_auth:
+    file: /etc/grow-team/secrets/ari-webhook-auth
