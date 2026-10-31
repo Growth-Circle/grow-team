@@ -37,7 +37,14 @@ from zerver.lib.outgoing_http import OutgoingSession
 from zerver.lib.push_notifications import get_mobile_push_content
 from zerver.lib.queue import queue_json_publish_rollback_unsafe
 from zerver.lib.url_encoding import pm_message_url, stream_message_url
-from zerver.models import ActivityWebhookDelivery, MutedUser, UserProfile, UserTopic
+from zerver.models import (
+    ActivityWebhookDelivery,
+    MutedUser,
+    Stream,
+    TaskNotification,
+    UserProfile,
+    UserTopic,
+)
 from zerver.models.users import get_system_bot
 
 logger = logging.getLogger(__name__)
@@ -300,6 +307,11 @@ def message_event(
     if MutedUser.objects.filter(user_profile=target, muted_user_id=message.sender_id).exists():
         return None
     if not message.is_channel_message:
+        # The Notification Bot tells the member of a card in a direct message
+        # that repeats the card event, and sends reminders and the notice of
+        # a failed delivery. None of those is a person writing to them.
+        if message.sender_id == get_system_bot(settings.NOTIFICATION_BOT, message.realm_id).id:
+            return None
         return "dm", False
     if "mentioned" in target_flags:
         return "mention", False
@@ -395,3 +407,60 @@ def queue_message_activity(
         if target_flags is None:
             return
         transaction.on_commit(lambda: queue_message_delivery(send_request, target_id, target_flags))
+
+
+def queue_card_delivery(notification: TaskNotification, card_url: str, card_label: str) -> None:
+    with logged_not_raised(f"task {notification.task_id}"):
+        task = notification.task
+        note = notification.note
+        if note is not None:
+            event = "card_mention"
+            content = plain_content(note.rendered_content)
+        else:
+            event = "task_assigned"
+            content = card_label
+        channel_id = None
+        channel = None
+        topic = None
+        if task.stream_id is not None:
+            channel = (
+                Stream.objects.filter(id=task.stream_id, realm_id=task.realm_id)
+                .values_list("name", flat=True)
+                .first()
+            )
+            if channel is not None:
+                channel_id = task.stream_id
+                topic = task.topic or None
+        payload = build_payload(
+            event=event,
+            message_id=None,
+            task_id=task.id,
+            channel_id=channel_id,
+            channel=channel,
+            topic=topic,
+            sender=notification.actor,
+            content=content,
+            url=card_url,
+            created_at=notification.date_created,
+        )
+        enqueue_delivery(
+            user=notification.user,
+            event=event,
+            dedupe_key=f"n{notification.id}",
+            payload=payload,
+            task_id=task.id,
+        )
+
+
+def queue_card_activity(notification: TaskNotification, *, card_url: str, card_label: str) -> None:
+    """Called when a card was handed to a member or a note mentioned them,
+    inside the transaction that records it."""
+    with logged_not_raised(f"task {notification.task_id}"):
+        target_id = activity_webhook_target_user_id()
+        if (
+            target_id is None
+            or notification.user_id != target_id
+            or notification.actor_id == target_id
+        ):
+            return
+        transaction.on_commit(lambda: queue_card_delivery(notification, card_url, card_label))

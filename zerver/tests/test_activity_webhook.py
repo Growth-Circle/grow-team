@@ -17,7 +17,9 @@ from django.core.management import call_command
 from django.test import override_settings
 from typing_extensions import override
 
+from zerver.actions.message_send import internal_send_private_message
 from zerver.actions.muted_users import do_mute_user
+from zerver.actions.tasks import do_add_task_note, do_create_task, do_update_task
 from zerver.actions.user_topics import do_set_user_topic_visibility_policy
 from zerver.lib.activity_webhook import (
     CONTENT_LIMIT,
@@ -26,12 +28,22 @@ from zerver.lib.activity_webhook import (
     RETRY_DELAYS,
     build_payload,
     enqueue_delivery,
+    queue_card_delivery,
     queue_message_delivery,
     send_due_deliveries,
 )
+from zerver.lib.tasks import get_or_create_default_board, realm_task_id_prefix
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.models import ActivityWebhookDelivery, Message, UserProfile, UserTopic
+from zerver.models import (
+    ActivityWebhookDelivery,
+    Message,
+    Task,
+    TaskNotification,
+    UserProfile,
+    UserTopic,
+)
 from zerver.models.streams import get_stream
+from zerver.models.tasks import TaskNote
 
 WEBHOOK_URL = "https://hooks.example.test/automations/webhook/test-id"
 AUTH_VALUE = "Bearer test-secret-value-1234"
@@ -448,8 +460,8 @@ class SecretTest(ActivityWebhookTestCase):
         )
 
 
-class MessageActivityTest(ActivityWebhookTestCase):
-    """The activity webhook, from a message that is sent to what is posted."""
+class WebhookEndpointTestCase(ActivityWebhookTestCase):
+    """An endpoint that accepts every post, and the members of the scenes."""
 
     @override
     def setUp(self) -> None:
@@ -470,6 +482,10 @@ class MessageActivityTest(ActivityWebhookTestCase):
     def posted(self) -> list[dict[str, Any]]:
         bodies = [call.request.body for call in self.requests.calls]
         return [orjson.loads(body) for body in bodies if body is not None]
+
+
+class MessageActivityTest(WebhookEndpointTestCase):
+    """The activity webhook, from a message that is sent to what is posted."""
 
     def follow(self, user: UserProfile, topic: str) -> None:
         do_set_user_topic_visibility_policy(
@@ -566,6 +582,15 @@ class MessageActivityTest(ActivityWebhookTestCase):
         self.send_personal_message(self.sender, self.user, f"@**{self.user.full_name}** hi")
 
         self.assertEqual([payload["event"] for payload in self.posted()], ["dm"])
+
+    def test_a_direct_message_from_the_notification_bot_makes_no_delivery(self) -> None:
+        notification_bot = self.notification_bot(self.realm)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            internal_send_private_message(notification_bot, self.user, "Your reminder")
+
+        self.assertEqual(self.deliveries(), [])
+        self.assert_length(self.requests.calls, 0)
 
     def test_the_members_own_messages_make_no_delivery(self) -> None:
         self.send_stream_message(self.user, "Denmark", "Hi @**all**", topic_name="launch")
@@ -729,3 +754,162 @@ class MessageActivityTest(ActivityWebhookTestCase):
         self.assertEqual(delivery.status, ActivityWebhookDelivery.PENDING)
         self.assertEqual(delivery.last_error, "HTTP 500")
         self.assertTrue(Message.objects.filter(id=message_id, realm_id=self.realm.id).exists())
+
+
+class CardActivityTest(WebhookEndpointTestCase):
+    """The activity webhook, from a card that is handed over or a note that
+    mentions the member."""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.board = get_or_create_default_board(self.realm)
+        self.column = self.board.columns.all()[0]
+
+    def create_card(self, assignee: UserProfile | None = None, **fields: Any) -> Task:
+        with self.captureOnCommitCallbacks(execute=True):
+            return do_create_task(
+                user_profile=self.sender,
+                board=self.board,
+                column=self.column,
+                title="Lock the October feature list",
+                assignee=assignee,
+                **fields,
+            )
+
+    def add_note(self, author: UserProfile, task: Task, mentioning: UserProfile) -> TaskNote:
+        with self.captureOnCommitCallbacks(execute=True):
+            return do_add_task_note(
+                user_profile=author,
+                task=task,
+                content=f"@**{mentioning.full_name}|{mentioning.id}** please **check** this",
+            ).note
+
+    def test_a_card_created_for_the_member_posts_task_assigned(self) -> None:
+        task = self.create_card(self.user)
+
+        [payload] = self.posted()
+        notification = TaskNotification.objects.get(task=task)
+        self.assertEqual(
+            payload,
+            {
+                "event": "task_assigned",
+                "message_id": None,
+                "task_id": task.id,
+                "channel_id": None,
+                "channel": None,
+                "topic": None,
+                "from_user_id": self.sender.id,
+                "from": self.sender.full_name,
+                "content": f"{realm_task_id_prefix(self.realm)}-{task.counter} {task.title}",
+                "url": f"{self.realm.url}/#tasks/{task.id}",
+                "created_at": notification.date_created.astimezone(PAYLOAD_TIMEZONE)
+                .replace(microsecond=0)
+                .isoformat(),
+                "wildcard": False,
+            },
+        )
+        [delivery] = self.deliveries()
+        self.assertEqual(delivery.task_id, task.id)
+        self.assertIsNone(delivery.message_id)
+        self.assertEqual(delivery.status, ActivityWebhookDelivery.SENT)
+
+    def test_a_card_that_has_a_channel_and_topic_carries_them(self) -> None:
+        stream = get_stream("Denmark", self.realm)
+
+        self.create_card(self.user, stream_id=stream.id, topic="launch")
+
+        [payload] = self.posted()
+        self.assertEqual(payload["channel_id"], stream.id)
+        self.assertEqual(payload["channel"], "Denmark")
+        self.assertEqual(payload["topic"], "launch")
+
+    def test_handing_a_card_to_the_member_later_posts_task_assigned(self) -> None:
+        task = self.create_card(self.othello)
+        self.assert_length(self.requests.calls, 0)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            do_update_task(user_profile=self.sender, task=task, changes={"assignee": self.user})
+
+        [payload] = self.posted()
+        self.assertEqual(payload["event"], "task_assigned")
+        self.assertEqual(payload["task_id"], task.id)
+
+    def test_a_card_handed_back_to_the_member_is_another_delivery(self) -> None:
+        task = self.create_card(self.user)
+        for assignee in [self.othello, self.user]:
+            with self.captureOnCommitCallbacks(execute=True):
+                do_update_task(user_profile=self.sender, task=task, changes={"assignee": assignee})
+
+        self.assertEqual([payload["event"] for payload in self.posted()], ["task_assigned"] * 2)
+
+    def test_the_same_notification_queued_again_is_not_sent_again(self) -> None:
+        task = self.create_card(self.user)
+        notification = TaskNotification.objects.get(task=task)
+
+        queue_card_delivery(notification, f"{self.realm.url}/#tasks/{task.id}", "label")
+
+        self.assert_length(self.requests.calls, 1)
+        self.assert_length(self.deliveries(), 1)
+
+    def test_a_note_that_mentions_the_member_posts_card_mention(self) -> None:
+        task = self.create_card(None)
+
+        note = self.add_note(self.sender, task, self.user)
+
+        [payload] = self.posted()
+        self.assertEqual(payload["event"], "card_mention")
+        self.assertEqual(payload["task_id"], task.id)
+        self.assertIsNone(payload["message_id"])
+        self.assertEqual(payload["from_user_id"], self.sender.id)
+        self.assertEqual(payload["content"], f"@{self.user.full_name} please check this")
+        self.assertEqual(payload["url"], f"{self.realm.url}/#tasks/{task.id}")
+        self.assertEqual(
+            payload["created_at"],
+            note.date_created.astimezone(PAYLOAD_TIMEZONE).replace(microsecond=0).isoformat(),
+        )
+
+    def test_two_notes_that_mention_the_member_are_two_deliveries(self) -> None:
+        task = self.create_card(None)
+
+        self.add_note(self.sender, task, self.user)
+        self.add_note(self.othello, task, self.user)
+
+        self.assertEqual([payload["event"] for payload in self.posted()], ["card_mention"] * 2)
+        self.assert_length(self.deliveries(), 2)
+
+    def test_the_members_own_actions_on_a_card_make_no_delivery(self) -> None:
+        own_card = self.create_card(None)
+        with self.captureOnCommitCallbacks(execute=True):
+            do_update_task(user_profile=self.user, task=own_card, changes={"assignee": self.user})
+        self.add_note(self.user, own_card, self.user)
+
+        self.assertEqual(self.deliveries(), [])
+        self.assert_length(self.requests.calls, 0)
+
+    def test_cards_and_notes_that_are_for_someone_else_make_no_delivery(self) -> None:
+        task = self.create_card(self.othello)
+        self.add_note(self.sender, task, self.othello)
+
+        self.assertEqual(self.deliveries(), [])
+
+    def test_nothing_is_queued_for_a_card_while_the_feature_is_unconfigured(self) -> None:
+        with override_settings(SANJI_ACTIVITY_WEBHOOK_URL=None):
+            task = self.create_card(self.user)
+            self.add_note(self.sender, task, self.user)
+
+        self.assertEqual(self.deliveries(), [])
+        self.assert_length(self.requests.calls, 0)
+
+    def test_a_card_is_saved_even_when_queuing_the_delivery_fails(self) -> None:
+        with (
+            self.assertLogs("zerver.lib.activity_webhook", level="ERROR") as logs,
+            mock.patch(
+                "zerver.lib.activity_webhook.enqueue_delivery", side_effect=RuntimeError("down")
+            ),
+        ):
+            task = self.create_card(self.user)
+
+        self.assertTrue(Task.objects.filter(id=task.id, realm_id=self.realm.id).exists())
+        self.assertTrue(TaskNotification.objects.filter(task=task, user=self.user).exists())
+        self.assertIn(f"task {task.id}", logs.output[0])

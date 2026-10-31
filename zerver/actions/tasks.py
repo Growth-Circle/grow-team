@@ -16,6 +16,7 @@ from django.utils.translation import gettext as _
 from django.utils.translation import override as override_language
 
 from zerver.actions.message_send import internal_send_private_message, internal_send_stream_message
+from zerver.lib.activity_webhook import queue_card_activity
 from zerver.lib.exceptions import JsonableError
 from zerver.lib.markdown import MessageRenderingResult, markdown_convert
 from zerver.lib.mention import MentionBackend, MentionData, silent_mention_syntax_for_user
@@ -414,10 +415,14 @@ def notify_task_member(
     """Open a Needs-you item for `recipient` and send them a direct message
     from the Notification Bot, so a phone push or an email reaches them
     when they are away from the board."""
-    TaskNotification.objects.create(user=recipient, task=task, note=note, actor=actor, kind=kind)
+    notification = TaskNotification.objects.create(
+        user=recipient, task=task, note=note, actor=actor, kind=kind
+    )
 
     sender = get_system_bot(django_settings.NOTIFICATION_BOT, task.realm_id)
-    card = code_span(f"{realm_task_id_prefix(task.realm)}-{task.counter} {task.title}")
+    card_label = f"{realm_task_id_prefix(task.realm)}-{task.counter} {task.title}"
+    card = code_span(card_label)
+    queue_card_activity(notification, card_url=task_card_link(task), card_label=card_label)
     with override_language(recipient.default_language):
         if kind == TaskNotification.MENTION:
             intro = _("{user} mentioned you in a note on {card}.")
