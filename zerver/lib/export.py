@@ -428,6 +428,10 @@ _EXCLUDED_SANJI_TABLES_BY_REASON = {
         "zerver_mcpjobplan",
         "zerver_mcppendingcall",
     ],
+    "The outbox of a webhook that this server's settings point at, which another server does "
+    "not have.": [
+        "zerver_activitywebhookdelivery",
+    ],
     "Derived or short-lived: it is made again from the messages and the providers, or it "
     "runs out by the next morning.": [
         "zerver_meeting",

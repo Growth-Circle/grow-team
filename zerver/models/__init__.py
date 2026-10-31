@@ -1,4 +1,5 @@
 from zerver.models import lookups as lookups
+from zerver.models.activity_webhook import ActivityWebhookDelivery as ActivityWebhookDelivery
 from zerver.models.agents import AgentApproval as AgentApproval
 from zerver.models.agents import AgentArtifact as AgentArtifact
 from zerver.models.agents import AgentAttempt as AgentAttempt

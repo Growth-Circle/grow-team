@@ -182,6 +182,14 @@ LOCAL_UPLOADS_DIR: str | None = None
 
 # Configure a private directory outside public upload and static trees.
 AGENT_ARTIFACT_ROOT: str | None = None
+
+# Send the activity of one member (mentions, direct messages, cards,
+# replies) to a webhook. The feature is off unless both the member's user id
+# and the URL are set. The Authorization header is read at send time from the
+# file named by SANJI_ACTIVITY_WEBHOOK_AUTH_FILE, so it is never in settings.
+SANJI_ACTIVITY_WEBHOOK_USER_ID: int | str | None = None
+SANJI_ACTIVITY_WEBHOOK_URL: str | None = None
+SANJI_ACTIVITY_WEBHOOK_AUTH_FILE: str | None = None
 LOCAL_AVATARS_DIR: str | None = None
 LOCAL_FILES_DIR: str | None = None
 MAX_FILE_UPLOAD_SIZE = 100

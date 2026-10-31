@@ -15,6 +15,7 @@ from zerver.actions.message_flags import do_mark_stream_messages_as_read
 from zerver.actions.message_send import internal_send_private_message
 from zerver.actions.realm_export import notify_realm_export
 from zerver.actions.realm_settings import scrub_deactivated_realm
+from zerver.lib.activity_webhook import send_due_deliveries
 from zerver.lib.export import export_realm_wrapper
 from zerver.lib.push_notifications import clear_push_device_tokens
 from zerver.lib.queue import retry_event
@@ -165,6 +166,8 @@ class DeferredWorker(QueueProcessingWorker):
                 realm.string_id,
                 time.time() - start,
             )
+        elif event["type"] == "send_activity_webhook":
+            send_due_deliveries(delivery_id=event["delivery_id"])
         elif event["type"] == "reupload_realm_emoji":
             # This is a special event queued by the migration for reuploading emojis.
             # We don't want to run the necessary code in the actual migration, so it simply
