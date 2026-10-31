@@ -7886,6 +7886,14 @@ msgstr "{count} tugasmu yang belum selesai belum punya tenggat."
 msgid "1 of your open tasks has no due date."
 msgstr "1 tugasmu yang belum selesai belum punya tenggat."
 
+#, python-brace-format
+msgid ""
+"The activity webhook could not deliver a {event} event after {attempts} "
+"tries ({reason}). The event was not sent."
+msgstr ""
+"Webhook aktivitas tidak bisa mengirim event {event} setelah {attempts} "
+"percobaan ({reason}). Event itu tidak terkirim."
+
 #~ msgid "Avatar"
 #~ msgstr "Avatar"
 
