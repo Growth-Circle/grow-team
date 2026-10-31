@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Grow Team activity webhook retries every 15 seconds
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+RandomizedDelaySec=2s
+Unit=grow-team-activity-webhooks.service
+
+[Install]
+WantedBy=timers.target
