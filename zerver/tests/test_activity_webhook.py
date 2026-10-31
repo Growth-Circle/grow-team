@@ -17,16 +17,21 @@ from django.core.management import call_command
 from django.test import override_settings
 from typing_extensions import override
 
+from zerver.actions.muted_users import do_mute_user
+from zerver.actions.user_topics import do_set_user_topic_visibility_policy
 from zerver.lib.activity_webhook import (
     CONTENT_LIMIT,
     MAX_ATTEMPTS,
+    PAYLOAD_TIMEZONE,
     RETRY_DELAYS,
     build_payload,
     enqueue_delivery,
+    queue_message_delivery,
     send_due_deliveries,
 )
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.models import ActivityWebhookDelivery, Message
+from zerver.models import ActivityWebhookDelivery, Message, UserProfile, UserTopic
+from zerver.models.streams import get_stream
 
 WEBHOOK_URL = "https://hooks.example.test/automations/webhook/test-id"
 AUTH_VALUE = "Bearer test-secret-value-1234"
@@ -441,3 +446,286 @@ class SecretTest(ActivityWebhookTestCase):
         self.assertEqual(
             responses.calls[0].request.headers["Authorization"], "Bearer rotated-value"
         )
+
+
+class MessageActivityTest(ActivityWebhookTestCase):
+    """The activity webhook, from a message that is sent to what is posted."""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.othello = self.example_user("othello")
+        self.realm = self.user.realm
+        for user in [self.user, self.sender, self.othello]:
+            self.subscribe(user, "Denmark")
+        self.requests = responses.RequestsMock(assert_all_requests_are_fired=False)
+        self.requests.start()
+        self.addCleanup(self.requests.stop)
+        self.addCleanup(self.requests.reset)
+        self.requests.add(responses.POST, WEBHOOK_URL, json={"success": True})
+
+    def deliveries(self) -> list[ActivityWebhookDelivery]:
+        return list(ActivityWebhookDelivery.objects.order_by("id"))
+
+    def posted(self) -> list[dict[str, Any]]:
+        bodies = [call.request.body for call in self.requests.calls]
+        return [orjson.loads(body) for body in bodies if body is not None]
+
+    def follow(self, user: UserProfile, topic: str) -> None:
+        do_set_user_topic_visibility_policy(
+            user,
+            get_stream("Denmark", self.realm),
+            topic,
+            visibility_policy=UserTopic.VisibilityPolicy.FOLLOWED,
+        )
+
+    def test_a_mention_of_the_member_posts_the_spec_payload(self) -> None:
+        stream = get_stream("Denmark", self.realm)
+
+        message_id = self.send_stream_message(
+            self.sender,
+            "Denmark",
+            f"Please **look** at `this` @**{self.user.full_name}**",
+            topic_name="launch",
+        )
+
+        [payload] = self.posted()
+        message = Message.objects.get(id=message_id)
+        self.assertEqual(
+            payload,
+            {
+                "event": "mention",
+                "message_id": message_id,
+                "task_id": None,
+                "channel_id": stream.id,
+                "channel": "Denmark",
+                "topic": "launch",
+                "from_user_id": self.sender.id,
+                "from": self.sender.full_name,
+                "content": f"Please look at this @{self.user.full_name}",
+                "url": f"{self.realm.url}/#narrow/channel/{stream.id}-Denmark/topic/launch/near/{message_id}",
+                "created_at": message.date_sent.astimezone(PAYLOAD_TIMEZONE)
+                .replace(microsecond=0)
+                .isoformat(),
+                "wildcard": False,
+            },
+        )
+        self.assertTrue(payload["created_at"].endswith("+07:00"))
+        [delivery] = self.deliveries()
+        self.assertEqual(delivery.status, ActivityWebhookDelivery.SENT)
+        self.assertEqual(delivery.message_id, message_id)
+        self.assertIsNone(delivery.task_id)
+
+    def test_a_channel_wildcard_mention_is_a_mention_marked_as_wildcard(self) -> None:
+        self.send_stream_message(self.sender, "Denmark", "Hello @**all**", topic_name="launch")
+
+        [payload] = self.posted()
+        self.assertEqual(payload["event"], "mention")
+        self.assertIs(payload["wildcard"], True)
+
+    def test_a_topic_wildcard_mention_reaches_a_participant_of_the_topic(self) -> None:
+        self.send_stream_message(self.user, "Denmark", "I am here", topic_name="launch")
+        self.send_stream_message(self.sender, "Denmark", "Hello @**topic**", topic_name="launch")
+
+        [payload] = self.posted()
+        self.assertEqual(payload["event"], "mention")
+        self.assertIs(payload["wildcard"], True)
+
+    def test_a_personal_mention_in_a_message_with_a_wildcard_is_not_a_wildcard(self) -> None:
+        self.send_stream_message(
+            self.sender, "Denmark", f"@**all** and @**{self.user.full_name}**", topic_name="launch"
+        )
+
+        [payload] = self.posted()
+        self.assertIs(payload["wildcard"], False)
+
+    def test_a_direct_message_has_no_channel_and_links_to_the_conversation(self) -> None:
+        message_id = self.send_personal_message(self.sender, self.user, "Hi **there**")
+
+        [payload] = self.posted()
+        user_ids = ",".join(str(user_id) for user_id in sorted([self.user.id, self.sender.id]))
+        self.assertEqual(payload["event"], "dm")
+        self.assertEqual(payload["message_id"], message_id)
+        self.assertEqual(payload["content"], "Hi there")
+        self.assertIsNone(payload["channel_id"])
+        self.assertIsNone(payload["channel"])
+        self.assertIsNone(payload["topic"])
+        self.assertEqual(
+            payload["url"], f"{self.realm.url}/#narrow/dm/{user_ids}/near/{message_id}"
+        )
+
+    def test_a_group_direct_message_is_a_dm(self) -> None:
+        message_id = self.send_group_direct_message(self.sender, [self.user, self.othello], "Hi")
+
+        [payload] = self.posted()
+        self.assertEqual(payload["event"], "dm")
+        self.assertEqual(payload["message_id"], message_id)
+        self.assertIn("-group/near/", payload["url"])
+
+    def test_a_direct_message_that_mentions_the_member_is_one_dm_and_no_mention(self) -> None:
+        self.send_personal_message(self.sender, self.user, f"@**{self.user.full_name}** hi")
+
+        self.assertEqual([payload["event"] for payload in self.posted()], ["dm"])
+
+    def test_the_members_own_messages_make_no_delivery(self) -> None:
+        self.send_stream_message(self.user, "Denmark", "Hi @**all**", topic_name="launch")
+        self.send_stream_message(
+            self.user, "Denmark", f"@**{self.user.full_name}** note", topic_name="launch"
+        )
+        self.send_personal_message(self.user, self.user, "note to self")
+        self.send_personal_message(self.user, self.sender, "Hello")
+        self.send_group_direct_message(self.user, [self.sender, self.othello], "Hello")
+
+        self.assertEqual(self.deliveries(), [])
+        self.assert_length(self.requests.calls, 0)
+
+    def test_messages_that_are_not_for_the_member_make_no_delivery(self) -> None:
+        self.send_stream_message(self.sender, "Denmark", "Hello everyone", topic_name="launch")
+        self.send_stream_message(
+            self.sender, "Denmark", f"@**{self.othello.full_name}** hi", topic_name="launch"
+        )
+        self.send_personal_message(self.sender, self.othello, "Hello")
+
+        self.assertEqual(self.deliveries(), [])
+
+    def test_a_followed_topic_makes_a_reply_once_the_member_has_written_in_it(self) -> None:
+        self.follow(self.user, "launch")
+        self.send_stream_message(self.sender, "Denmark", "Before you wrote", topic_name="launch")
+        self.assert_length(self.requests.calls, 0)
+
+        self.send_stream_message(self.user, "Denmark", "My message", topic_name="launch")
+        message_id = self.send_stream_message(
+            self.sender, "Denmark", "After you wrote", topic_name="launch"
+        )
+
+        [payload] = self.posted()
+        self.assertEqual(payload["event"], "reply")
+        self.assertEqual(payload["message_id"], message_id)
+        self.assertEqual(payload["topic"], "launch")
+        self.assertIs(payload["wildcard"], False)
+
+    def test_the_topic_name_of_a_reply_matches_without_regard_to_case(self) -> None:
+        self.follow(self.user, "Launch")
+        self.send_stream_message(self.user, "Denmark", "My message", topic_name="LAUNCH")
+        self.send_stream_message(self.sender, "Denmark", "Answer", topic_name="launch")
+
+        self.assertEqual([payload["event"] for payload in self.posted()], ["reply"])
+
+    def test_a_topic_that_is_not_followed_makes_no_reply(self) -> None:
+        self.send_stream_message(self.user, "Denmark", "My message", topic_name="launch")
+        self.send_stream_message(self.sender, "Denmark", "Answer", topic_name="launch")
+
+        self.assertEqual(self.deliveries(), [])
+
+    def test_a_followed_topic_that_the_member_never_wrote_in_makes_no_reply(self) -> None:
+        self.follow(self.user, "launch")
+        self.send_stream_message(self.sender, "Denmark", "Anyone here?", topic_name="launch")
+
+        self.assertEqual(self.deliveries(), [])
+
+    def test_a_bot_makes_no_reply(self) -> None:
+        bot = self.create_test_bot("activity", self.sender)
+        self.subscribe(bot, "Denmark")
+        self.follow(self.user, "launch")
+        self.send_stream_message(self.user, "Denmark", "My message", topic_name="launch")
+
+        self.send_stream_message(bot, "Denmark", "Automated update", topic_name="launch")
+
+        self.assertEqual(self.deliveries(), [])
+
+    def test_a_bot_that_mentions_the_member_still_makes_a_mention(self) -> None:
+        bot = self.create_test_bot("activity", self.sender)
+        self.subscribe(bot, "Denmark")
+
+        self.send_stream_message(
+            bot, "Denmark", f"@**{self.user.full_name}** build failed", topic_name="launch"
+        )
+
+        [payload] = self.posted()
+        self.assertEqual(payload["event"], "mention")
+        self.assertEqual(payload["from_user_id"], bot.id)
+
+    def test_a_mention_in_a_followed_topic_is_a_mention_and_not_also_a_reply(self) -> None:
+        self.follow(self.user, "launch")
+        self.send_stream_message(self.user, "Denmark", "My message", topic_name="launch")
+
+        self.send_stream_message(
+            self.sender, "Denmark", f"@**{self.user.full_name}** ping", topic_name="launch"
+        )
+
+        self.assertEqual([payload["event"] for payload in self.posted()], ["mention"])
+        self.assert_length(self.deliveries(), 1)
+
+    def test_a_message_from_someone_the_member_muted_makes_no_delivery(self) -> None:
+        do_mute_user(self.user, self.sender)
+
+        self.send_stream_message(
+            self.sender, "Denmark", f"@**{self.user.full_name}** hi", topic_name="launch"
+        )
+        self.send_personal_message(self.sender, self.user, "Hello")
+
+        self.assertEqual(self.deliveries(), [])
+
+    def test_the_same_message_queued_again_is_not_sent_again(self) -> None:
+        with mock.patch(
+            "zerver.lib.activity_webhook.queue_message_delivery", wraps=queue_message_delivery
+        ) as queued:
+            self.send_personal_message(self.sender, self.user, "Hello")
+
+        queue_message_delivery(*queued.call_args.args)
+
+        self.assert_length(self.requests.calls, 1)
+        self.assert_length(self.deliveries(), 1)
+
+    def test_nothing_is_queued_while_the_feature_is_unconfigured(self) -> None:
+        with override_settings(SANJI_ACTIVITY_WEBHOOK_URL=None):
+            self.send_personal_message(self.sender, self.user, "Hello")
+        with override_settings(SANJI_ACTIVITY_WEBHOOK_USER_ID=None):
+            self.send_stream_message(
+                self.sender, "Denmark", f"@**{self.user.full_name}** hi", topic_name="launch"
+            )
+        with override_settings(SANJI_ACTIVITY_WEBHOOK_USER_ID="", SANJI_ACTIVITY_WEBHOOK_URL=""):
+            self.send_personal_message(self.sender, self.user, "Hello")
+
+        self.assertEqual(self.deliveries(), [])
+        self.assert_length(self.requests.calls, 0)
+
+    def test_a_member_of_another_organization_with_that_id_gets_nothing(self) -> None:
+        zephyr_user = self.mit_user("starnine")
+        with override_settings(SANJI_ACTIVITY_WEBHOOK_USER_ID=str(zephyr_user.id)):
+            self.send_personal_message(self.sender, self.user, "Hello")
+
+        self.assertEqual(self.deliveries(), [])
+
+    def test_a_message_is_sent_even_when_queuing_the_delivery_fails(self) -> None:
+        with (
+            self.assertLogs("zerver.lib.activity_webhook", level="ERROR") as logs,
+            mock.patch(
+                "zerver.lib.activity_webhook.enqueue_delivery", side_effect=RuntimeError("down")
+            ),
+        ):
+            message_id = self.send_personal_message(self.sender, self.user, "Hello")
+
+        self.assertTrue(Message.objects.filter(id=message_id, realm_id=self.realm.id).exists())
+        self.assertIn(f"message {message_id}", logs.output[0])
+
+    def test_a_message_is_sent_even_when_the_user_id_setting_is_not_a_number(self) -> None:
+        with (
+            self.assertLogs("zerver.lib.activity_webhook", level="ERROR"),
+            override_settings(SANJI_ACTIVITY_WEBHOOK_USER_ID="ari"),
+        ):
+            message_id = self.send_personal_message(self.sender, self.user, "Hello")
+
+        self.assertTrue(Message.objects.filter(id=message_id, realm_id=self.realm.id).exists())
+        self.assertEqual(self.deliveries(), [])
+
+    def test_a_failing_endpoint_is_retried_and_does_not_affect_the_message(self) -> None:
+        self.requests.replace(responses.POST, WEBHOOK_URL, status=500)
+
+        message_id = self.send_personal_message(self.sender, self.user, "Hello")
+
+        [delivery] = self.deliveries()
+        self.assertEqual(delivery.message_id, message_id)
+        self.assertEqual(delivery.status, ActivityWebhookDelivery.PENDING)
+        self.assertEqual(delivery.last_error, "HTTP 500")
+        self.assertTrue(Message.objects.filter(id=message_id, realm_id=self.realm.id).exists())

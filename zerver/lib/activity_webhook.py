@@ -31,10 +31,13 @@ from django.utils.timezone import now as timezone_now
 from django.utils.translation import gettext as _
 from django.utils.translation import override as override_language
 
+from zerver.lib.display_recipient import get_display_recipient
+from zerver.lib.message import SendMessageRequest
 from zerver.lib.outgoing_http import OutgoingSession
 from zerver.lib.push_notifications import get_mobile_push_content
 from zerver.lib.queue import queue_json_publish_rollback_unsafe
-from zerver.models import ActivityWebhookDelivery, UserProfile
+from zerver.lib.url_encoding import pm_message_url, stream_message_url
+from zerver.models import ActivityWebhookDelivery, MutedUser, UserProfile, UserTopic
 from zerver.models.users import get_system_bot
 
 logger = logging.getLogger(__name__)
@@ -282,3 +285,113 @@ def send_due_deliveries(*, delivery_id: int | None = None, limit: int = RUN_LIMI
         if delivery_id is not None:
             break
     return tries
+
+
+def message_event(
+    send_request: SendMessageRequest, target: UserProfile, target_flags: list[str] | None
+) -> tuple[str, bool] | None:
+    """The event that a message is for `target`, and whether it was a
+    wildcard mention, or None when it is none. `target_flags` are the flags
+    of the member's UserMessage row; no row means the message did not reach
+    them."""
+    message = send_request.message
+    if target_flags is None:
+        return None
+    if MutedUser.objects.filter(user_profile=target, muted_user_id=message.sender_id).exists():
+        return None
+    if not message.is_channel_message:
+        return "dm", False
+    if "mentioned" in target_flags:
+        return "mention", False
+    if "stream_wildcard_mentioned" in target_flags or "topic_wildcard_mentioned" in target_flags:
+        return "mention", True
+    if message.sender.is_bot:
+        return None
+    # The Replies rule of zerver/lib/needs.py: a followed topic that the
+    # member has already written in.
+    from zerver.lib.needs import last_own_message_ids
+
+    topic_name = message.topic_name()
+    if not UserTopic.objects.filter(
+        user_profile=target,
+        recipient_id=message.recipient_id,
+        topic_name__iexact=topic_name,
+        visibility_policy=UserTopic.VisibilityPolicy.FOLLOWED,
+    ).exists():
+        return None
+    last_own = last_own_message_ids(target, {(message.recipient_id, topic_name.upper())}).get(
+        (message.recipient_id, topic_name.upper())
+    )
+    if last_own is None or last_own > message.id:
+        return None
+    return "reply", False
+
+
+def message_url(send_request: SendMessageRequest) -> str:
+    message = send_request.message
+    if send_request.stream is not None:
+        return stream_message_url(
+            send_request.realm,
+            {
+                "id": message.id,
+                "stream_id": send_request.stream.id,
+                "display_recipient": send_request.stream.name,
+                "topic": message.topic_name(),
+            },
+        )
+    return pm_message_url(
+        send_request.realm,
+        {"id": message.id, "display_recipient": get_display_recipient(message.recipient)},
+    )
+
+
+def queue_message_delivery(
+    send_request: SendMessageRequest, target_id: int, target_flags: list[str] | None
+) -> None:
+    with logged_not_raised(f"message {send_request.message.id}"):
+        target = UserProfile.objects.filter(
+            id=target_id, realm_id=send_request.realm.id, is_active=True
+        ).first()
+        if target is None:
+            return
+        decision = message_event(send_request, target, target_flags)
+        if decision is None:
+            return
+        event, wildcard = decision
+        message = send_request.message
+        stream = send_request.stream
+        payload = build_payload(
+            event=event,
+            message_id=message.id,
+            task_id=None,
+            channel_id=stream.id if stream is not None else None,
+            channel=stream.name if stream is not None else None,
+            topic=message.topic_name() if stream is not None else None,
+            sender=message.sender,
+            content=plain_content(message.rendered_content or ""),
+            url=message_url(send_request),
+            created_at=message.date_sent,
+            wildcard=wildcard,
+        )
+        enqueue_delivery(
+            user=target,
+            event=event,
+            dedupe_key=f"m{message.id}",
+            payload=payload,
+            message_id=message.id,
+        )
+
+
+def queue_message_activity(
+    send_request: SendMessageRequest, user_flags: dict[int, list[str]]
+) -> None:
+    """Called for each message that was just sent, inside its transaction.
+    What is queued is decided and written once the transaction commits."""
+    with logged_not_raised(f"message {send_request.message.id}"):
+        target_id = activity_webhook_target_user_id()
+        if target_id is None or send_request.message.sender_id == target_id:
+            return
+        target_flags = user_flags.get(target_id)
+        if target_flags is None:
+            return
+        transaction.on_commit(lambda: queue_message_delivery(send_request, target_id, target_flags))

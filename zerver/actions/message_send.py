@@ -1291,6 +1291,11 @@ def _do_send_messages(
 
         user_flags = user_message_flags.get(send_request.message.id, {})
 
+        # Imported here because the webhook module imports from this one.
+        from zerver.lib.activity_webhook import queue_message_activity
+
+        queue_message_activity(send_request, user_flags)
+
         """
         TODO:  We may want to limit user_ids to only those users who have
                UserMessage rows, if only for minor performance reasons.
