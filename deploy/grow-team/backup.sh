@@ -28,7 +28,8 @@ tar -C / -czf "$backup_dir/operations.tar.gz" \
   etc/systemd/system/grow-team-backup.service \
   etc/systemd/system/grow-team-backup.timer \
   etc/systemd/system/grow-team-agent-reconcile.service \
-  etc/systemd/system/grow-team-agent-reconcile.timer
+  etc/systemd/system/grow-team-agent-reconcile.timer \
+  etc/systemd/system/grow-team-agent-loop.service
 chmod 600 "$backup_dir"/*.tar.gz
 tar -tzf "$backup_dir/zulip.tar.gz" > "$backup_dir/files.txt"
 (

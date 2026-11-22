@@ -1,0 +1,20 @@
+[Unit]
+Description=Run Grow Team activity webhook retries and agent reconcile in one process
+Requisite=grow-team.service
+After=grow-team.service
+ConditionPathExists=/run/grow-team-docker/docker.sock
+
+[Service]
+Type=simple
+Slice=grow-team.slice
+Nice=10
+UMask=0077
+ExecStartPre=/opt/grow-team/deploy/agent-loop-stop.sh
+ExecStart=/opt/grow-team/deploy/agent-loop.sh
+ExecStopPost=/opt/grow-team/deploy/agent-loop-stop.sh
+Restart=always
+RestartSec=15
+SuccessExitStatus=75
+
+[Install]
+WantedBy=multi-user.target

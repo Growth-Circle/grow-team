@@ -259,8 +259,10 @@ sudo /opt/grow-team/deploy/compose.sh exec -T --user root zulip \
 
 Tanpa `/data/agent-artifacts`, server menolak hasil job dan job berakhir `interrupted`.
 
-`grow-team-agent-reconcile.timer` mengirim hasil job ke percakapan setiap 15 detik.
-Pasang `reconcile-agents.sh` di `/opt/grow-team/deploy` dan kedua unit dari `systemd/` di `/etc/systemd/system`.
+`grow-team-agent-loop.service` menjalankan satu proses panjang di container Zulip.
+Proses ini mengirim hasil job ke percakapan dan mengulang webhook aktivitas setiap 15 detik.
+Pasang `agent-loop.sh`, `agent-loop-stop.sh`, dan `agent_loop.py` di `/opt/grow-team/deploy`, dan unit dari `systemd/` di `/etc/systemd/system`.
+Timer `grow-team-agent-reconcile.timer` dan `grow-team-activity-webhooks.timer` harus tetap mati. Keduanya memboot Django tiap 15 detik dan memakai sekitar 100% CPU.
 Tanpa timer ini, job selesai tetapi jawabannya tertahan pada status `verifying`.
 
 ## Email Cloudflare

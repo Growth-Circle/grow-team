@@ -21,6 +21,7 @@ UNITS = (
     "grow-team-backup.timer",
     "grow-team-agent-reconcile.service",
     "grow-team-agent-reconcile.timer",
+    "grow-team-agent-loop.service",
 )
 
 
