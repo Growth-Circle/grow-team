@@ -1,6 +1,10 @@
 # Sanji
 
 Sanji adalah aplikasi kolaborasi berbasis web untuk tim Growth Circle.
+Sanji adalah kelanjutan produk Grow Team. **Repo dan folder `grow-team` masih
+diperlukan; jangan hapus.** Baca **[peta repo dan sumber produksi](REPOSITORY.md)**
+sebelum clone, build, atau menjalankan aplikasi di VPS lain.
+
 Percakapan dibagi menjadi kanal dan topik agar keputusan mudah ditemukan kembali.
 
 - Aplikasi tim: <https://team.growc.id>
@@ -18,9 +22,10 @@ Anggota dapat bekerja langsung melalui browser.
 
 ## Pengembangan
 
-Branch utama proyek ini adalah `grow-team`.
-Panduan teknis pengembangan tersedia di [docs](https://github.com/Growth-Circle/grow-team/blob/grow-team/docs/index.md).
-Konfigurasi instalasi tim tersedia di [deploy/grow-team](https://github.com/Growth-Circle/grow-team/blob/grow-team/deploy/grow-team/README.md).
+Branch dasar Grow Team adalah `grow-team`. Sumber Sanji yang aktif di produksi
+ada di branch `feature/team-mcp`; lihat [peta repo](REPOSITORY.md).
+Panduan teknis pengembangan tersedia di [docs](docs/index.md).
+Konfigurasi instalasi tim tersedia di [deploy/grow-team](deploy/grow-team/README.md).
 
 Perubahan sumber perlu dibangun menjadi image aplikasi sebelum digunakan di server.
 Push GitHub tidak otomatis mengganti image produksi.
