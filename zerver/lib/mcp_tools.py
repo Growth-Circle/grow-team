@@ -145,7 +145,16 @@ class UploadFile(Arguments):
 
 class GetNeeds(Arguments):
     kind: (
-        Literal["approval", "mention", "decision", "card_mention", "card_assigned", "reply"] | None
+        Literal[
+            "approval",
+            "mention",
+            "decision",
+            "card_mention",
+            "card_assigned",
+            "card_review",
+            "reply",
+        ]
+        | None
     ) = None
     # "resolved" lists the items that the account handled today.
     status: Literal["open", "resolved"] = "open"

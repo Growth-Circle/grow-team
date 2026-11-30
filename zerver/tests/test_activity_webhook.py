@@ -835,6 +835,23 @@ class CardActivityTest(WebhookEndpointTestCase):
         self.assertEqual(payload["event"], "task_assigned")
         self.assertEqual(payload["task_id"], task.id)
 
+    def test_a_review_request_to_the_member_is_not_delivered(self) -> None:
+        review_column = next(column for column in self.board.columns.all() if column.is_review)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            do_create_task(
+                user_profile=self.sender,
+                board=self.board,
+                column=review_column,
+                title="Lock the October feature list",
+                assignee=self.othello,
+                reviewer=self.user,
+            )
+
+        self.assertTrue(TaskNotification.objects.filter(user=self.user, kind="review").exists())
+        self.assertEqual(self.posted(), [])
+        self.assertEqual(self.deliveries(), [])
+
     def test_a_card_handed_back_to_the_member_is_another_delivery(self) -> None:
         task = self.create_card(self.user)
         for assignee in [self.othello, self.user]:

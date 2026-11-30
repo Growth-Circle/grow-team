@@ -1022,7 +1022,7 @@ class EventTaskNotificationAdd(BaseEvent):
     type: Literal["task_notification"]
     op: Literal["add"]
     task_id: int
-    kind: Literal["mention", "assigned"]
+    kind: Literal["mention", "assigned", "review"]
 
 
 class EventTaskNotificationResolve(BaseEvent):

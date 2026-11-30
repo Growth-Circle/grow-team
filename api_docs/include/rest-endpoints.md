@@ -69,6 +69,7 @@
 * [Add a note to a task card](/api/add-task-note)
 * [Delete a note from a task card](/api/delete-task-note)
 * [Mark a task card's notifications for you as handled](/api/resolve-task-notifications)
+* [Approve a task card or ask for changes](/api/review-task)
 * [Get your plan for a day](/api/get-task-plan)
 * [Add a card to your plan for a day](/api/add-task-to-plan)
 * [Move a card within your plan](/api/reorder-task-plan)

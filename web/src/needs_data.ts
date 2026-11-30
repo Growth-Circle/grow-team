@@ -65,6 +65,7 @@ const NEED_KINDS = [
     "decision",
     "card_mention",
     "card_assigned",
+    "card_review",
     "reply",
 ] as const;
 
@@ -102,6 +103,7 @@ export const need_counts_schema = z.object({
     decision: z.number(),
     card_mention: z.number(),
     card_assigned: z.number(),
+    card_review: z.number(),
     reply: z.number(),
     all: z.number(),
 });
@@ -137,6 +139,7 @@ const TAB_FOR_KIND: Record<NeedKind, Exclude<NeedTab, "all">> = {
     decision: "decision",
     card_mention: "mentions",
     card_assigned: "assigned",
+    card_review: "approval",
     reply: "replies",
 };
 
@@ -259,10 +262,11 @@ export function rows_for_items(items: NeedItem[]): NeedRow[] {
     return rows;
 }
 
-// A note that mentions the person, or a card they are now responsible
-// for. Neither waits on an agent, and both are answered on the card.
+// A note that mentions the person, a card they are now responsible for,
+// or a card that waits on their review. None waits on an agent, and all
+// are answered on the card.
 export function is_card_kind(kind: NeedKind): boolean {
-    return kind === "card_mention" || kind === "card_assigned";
+    return kind === "card_mention" || kind === "card_assigned" || kind === "card_review";
 }
 
 // A mention in a note shows the card title, then the note as far as it
@@ -356,9 +360,10 @@ export async function commit_card_seen(item: NeedItem): Promise<void> {
 }
 
 // A mention or a card item can be handled with others in one call.
-// Approvals and decisions are answered one at a time.
+// Approvals and decisions are answered one at a time, and a review
+// request only ends when the card leaves review.
 export function is_bulk_resolvable(item: NeedItem): boolean {
-    return item.kind === "mention" || is_card_kind(item.kind);
+    return item.kind === "mention" || (is_card_kind(item.kind) && item.kind !== "card_review");
 }
 
 // What the person can mark done together in a tab: the cards they can

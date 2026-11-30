@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 
 # The counts of the task card and reply kinds, for a test that creates no
 # item of either.
-NO_CARDS_OR_REPLIES = {"card_mention": 0, "card_assigned": 0, "reply": 0}
+NO_CARDS_OR_REPLIES = {"card_mention": 0, "card_assigned": 0, "card_review": 0, "reply": 0}
 
 
 class NeedsTestCase(ZulipTestCase):

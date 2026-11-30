@@ -72,6 +72,9 @@ MENTION_TTL = timedelta(days=7)
 # A team-wide mention (a daily summary, say) is stale sooner than a mention
 # of one person: it leaves the list after this, though it stays in its channel.
 BROADCAST_TTL = timedelta(hours=48)
+# A review request waits on a person's decision, and a card can sit in
+# review for weeks, so it is listed far longer than a mention.
+REVIEW_TTL = timedelta(days=90)
 # Q-05: a read mention only becomes a need again once this much time has
 # passed with no reply from the mentioned user in that conversation.
 MENTION_REPLY_GRACE = timedelta(hours=2)
@@ -113,7 +116,15 @@ REPLY_MESSAGE_LIMIT = 500
 # The item names this many of the people who wrote.
 REPLY_NAMES_LIMIT = 3
 
-KINDS = ("approval", "mention", "decision", "card_mention", "card_assigned", "reply")
+KINDS = (
+    "approval",
+    "mention",
+    "decision",
+    "card_mention",
+    "card_assigned",
+    "card_review",
+    "reply",
+)
 
 # An approval for a call that an external client made to an Ask first tool has
 # this prefix in its id instead of "approval" (spec 03: no new kind).
@@ -207,6 +218,7 @@ class NeedCounts(TypedDict):
     decision: int
     card_mention: int
     card_assigned: int
+    card_review: int
     reply: int
     all: int
 
@@ -510,7 +522,8 @@ def _mention_item(
 
 def _card_item(notification: TaskNotification, *, task_id_prefix: str, broadcast: bool) -> NeedItem:
     task = notification.task
-    expires_at = notification.date_created + MENTION_TTL
+    ttl = REVIEW_TTL if notification.kind == TaskNotification.REVIEW else MENTION_TTL
+    expires_at = notification.date_created + ttl
     resolved_at = notification.resolved_at
     if notification.note is not None:
         text = _mention_excerpt(notification.note.rendered_content)
@@ -801,8 +814,9 @@ def _card_items(
         user=actor, task__realm=actor.realm
     ).select_related("task", "note", "actor")
     if resolved_since is None:
-        notifications = notifications.filter(
-            resolved_at__isnull=True, date_created__gt=timezone_now() - MENTION_TTL
+        notifications = notifications.filter(resolved_at__isnull=True).filter(
+            Q(date_created__gt=timezone_now() - MENTION_TTL)
+            | Q(kind=TaskNotification.REVIEW, date_created__gt=timezone_now() - REVIEW_TTL)
         )
     else:
         notifications = notifications.filter(resolved_at__gte=resolved_since)
@@ -820,7 +834,11 @@ def _card_items(
         },
         actor,
     )
-    buckets: dict[str, list[NeedItem]] = {"card_mention": [], "card_assigned": []}
+    buckets: dict[str, list[NeedItem]] = {
+        "card_mention": [],
+        "card_assigned": [],
+        "card_review": [],
+    }
     for notification in readable:
         item = _card_item(
             notification,
@@ -1160,6 +1178,7 @@ def _count_items(buckets: dict[str, list[NeedItem]]) -> NeedCounts:
         "decision": len(buckets["decision"]),
         "card_mention": len(buckets["card_mention"]),
         "card_assigned": len(buckets["card_assigned"]),
+        "card_review": len(buckets["card_review"]),
         "reply": len(buckets["reply"]),
         "all": sum(len(values) for values in buckets.values()),
     }
@@ -1349,7 +1368,7 @@ def _unresolve_card_notification(actor: UserProfile, notification_id: int) -> No
         user=actor,
         task_id=notification.task_id,
         resolved_at__gte=timezone_now() - CARD_UNDO_WINDOW,
-    ).update(resolved_at=None)
+    ).exclude(kind=TaskNotification.REVIEW).update(resolved_at=None)
 
 
 def unresolve_card_notification(actor: UserProfile, notification_id: int) -> None:

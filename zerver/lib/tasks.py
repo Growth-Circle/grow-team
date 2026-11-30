@@ -135,6 +135,18 @@ def check_can_move_task(user_profile: UserProfile, task: Task) -> None:
         raise JsonableError(_("You do not have permission to change this task."))
 
 
+def check_can_review_task(user_profile: UserProfile, task: Task) -> None:
+    """Only the card's reviewer or an organization administrator decides
+    a review, and only while the card is in a review column. Callers reach
+    this after access_task_by_id has proven the card is visible."""
+    if task.reviewer_id is None:
+        raise JsonableError(_("This card has no reviewer."))
+    if user_profile.id != task.reviewer_id and not user_profile.is_realm_admin:
+        raise JsonableError(_("Only the reviewer or an administrator can review this card."))
+    if not task.column.is_review:
+        raise JsonableError(_("This card is not awaiting review."))
+
+
 def access_task_note(task: Task, note_id: int) -> TaskNote:
     try:
         return TaskNote.objects.get(id=note_id, task=task)

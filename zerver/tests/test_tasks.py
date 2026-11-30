@@ -1,4 +1,5 @@
-from typing import Any
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import orjson
@@ -6,7 +7,9 @@ from django.conf import settings
 from django.utils.timezone import now as timezone_now
 from typing_extensions import override
 
-from zerver.actions.tasks import do_create_task, do_move_task
+from zerver.actions.tasks import do_create_task, do_move_task, do_review_task, do_update_task
+from zerver.actions.users import do_deactivate_user
+from zerver.lib import needs
 from zerver.lib.event_schema import (
     check_task_note_add,
     check_task_note_remove,
@@ -14,6 +17,7 @@ from zerver.lib.event_schema import (
     check_task_notification_resolve,
     check_task_update,
 )
+from zerver.lib.exceptions import JsonableError
 from zerver.lib.tasks import (
     get_or_create_default_board,
     hidden_done_task_ids,
@@ -34,6 +38,9 @@ from zerver.models import (
 )
 from zerver.models.agents import AgentRealmSettings
 from zerver.models.users import get_system_bot
+
+if TYPE_CHECKING:
+    from django.test.client import _MonkeyPatchedWSGIResponse as TestHttpResponse
 
 
 class TaskBoardTestCase(ZulipTestCase):
@@ -1215,3 +1222,427 @@ class TaskNoteMentionTest(TaskBoardTestCase):
         result = self.client_delete(f"/json/tasks/{card.id}")
         self.assert_json_success(result)
         self.assertFalse(TaskNotification.objects.exists())
+
+
+class TaskReviewTest(TaskBoardTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.cordelia = self.example_user("cordelia")
+        self.othello = self.example_user("othello")
+        self.iago = self.example_user("iago")
+        self.bot = get_system_bot(settings.NOTIFICATION_BOT, self.hamlet.realm_id)
+        self.review = self.column_named("Awaiting review")
+        self.in_progress = self.column_named("In progress")
+        self.done = self.column_named("Done")
+
+    def create_reviewed_card(
+        self, *, column: TaskBoardColumn | None = None, reviewer: UserProfile | None = None
+    ) -> Task:
+        return do_create_task(
+            user_profile=self.hamlet,
+            board=self.board,
+            column=column or self.in_progress,
+            title="Lock the October feature list",
+            assignee=self.othello,
+            reviewer=reviewer or self.cordelia,
+        )
+
+    def notification_messages(self, user: UserProfile) -> list[Message]:
+        return list(
+            Message.objects.filter(
+                realm_id=user.realm_id, sender=self.bot, usermessage__user_profile_id=user.id
+            )
+            .exclude(content__contains="made you responsible")
+            .order_by("id")
+        )
+
+    def move(self, actor: UserProfile, card: Task, column: TaskBoardColumn) -> None:
+        self.login_user(actor)
+        result = self.client_patch(f"/json/tasks/{card.id}", {"column_id": column.id})
+        self.assert_json_success(result)
+
+    def decide(
+        self, actor: UserProfile, card: Task, decision: str, note: str | None = None
+    ) -> "TestHttpResponse":
+        self.login_user(actor)
+        params = {"decision": decision}
+        if note is not None:
+            params["note"] = note
+        return self.client_post(f"/json/tasks/{card.id}/review", params)
+
+    def open_review_requests(self) -> list[TaskNotification]:
+        return list(
+            TaskNotification.objects.filter(kind=TaskNotification.REVIEW, resolved_at__isnull=True)
+        )
+
+    def review_needs(self, user: UserProfile) -> list[needs.NeedItem]:
+        return needs.list_needs(user, kind="card_review", status="open", since=None)["items"]
+
+    def test_card_entering_review_asks_the_reviewer(self) -> None:
+        card = self.create_reviewed_card()
+
+        with mock.patch("zerver.actions.tasks.send_event_on_commit") as send_event:
+            self.move(self.othello, card, self.review)
+
+        [notification] = self.open_review_requests()
+        self.assertEqual(notification.user_id, self.cordelia.id)
+        self.assertEqual(notification.actor_id, self.othello.id)
+        self.assertEqual(notification.task_id, card.id)
+
+        [message] = self.notification_messages(self.cordelia)
+        self.assertIn(
+            f"@_**{self.othello.full_name}|{self.othello.id}** asked for your review of",
+            message.content,
+        )
+        self.assertIn("`GT-1 Lock the October feature list`", message.content)
+        self.assertIn(f"[Open the card]({self.hamlet.realm.url}/#tasks/{card.id})", message.content)
+
+        [call] = [c for c in send_event.call_args_list if c.args[1]["type"] == "task_notification"]
+        check_task_notification_add("event", {**call.args[1], "id": 0})
+        self.assertEqual(call.args[1]["kind"], "review")
+        self.assertEqual(call.args[2], [self.cordelia.id])
+
+        [item] = self.review_needs(self.cordelia)
+        self.assertEqual(item["id"], f"card_review:{notification.id}")
+        self.assertEqual(item["task"], {"id": card.id, "display_id": "GT-1", "title": card.title})
+        self.assertFalse(item["expired"])
+        counts = needs.list_needs(self.cordelia, kind=None, status="open", since=None)["counts"]
+        self.assertEqual(counts["card_review"], 1)
+
+    def test_card_created_in_review_asks_the_reviewer(self) -> None:
+        self.create_reviewed_card(column=self.review)
+
+        self.assert_length(self.open_review_requests(), 1)
+
+    def test_nobody_is_asked_when_there_is_no_one_to_ask(self) -> None:
+        card = do_create_task(
+            user_profile=self.hamlet,
+            board=self.board,
+            column=self.in_progress,
+            title="No reviewer",
+        )
+        self.move(self.hamlet, card, self.review)
+
+        # The reviewer moving the card themselves already knows about it.
+        own_card = self.create_reviewed_card()
+        self.move(self.cordelia, own_card, self.review)
+        # A bot reviewer has no inbox.
+        bot_card = self.create_reviewed_card(reviewer=self.example_user("default_bot"))
+        self.move(self.hamlet, bot_card, self.review)
+
+        self.assertEqual(self.open_review_requests(), [])
+
+    def test_staying_in_review_asks_once(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        self.login_user(self.hamlet)
+        result = self.client_patch(f"/json/tasks/{card.id}", {"position": 5.0})
+        self.assert_json_success(result)
+        self.move(self.hamlet, card, self.review)
+
+        self.assert_length(TaskNotification.objects.filter(kind=TaskNotification.REVIEW), 1)
+        self.assert_length(self.notification_messages(self.cordelia), 1)
+
+    def test_opening_the_card_does_not_close_the_request(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        self.login_user(self.cordelia)
+        result = self.client_post(f"/json/tasks/{card.id}/notifications/resolve")
+        self.assert_json_success(result)
+
+        self.assert_length(self.open_review_requests(), 1)
+        self.assert_length(self.review_needs(self.cordelia), 1)
+
+    def test_request_stays_listed_for_weeks_but_not_forever(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+        notification = TaskNotification.objects.get(task=card, kind=TaskNotification.REVIEW)
+
+        notification.date_created = timezone_now() - timedelta(days=34)
+        notification.save(update_fields=["date_created"])
+        self.assert_length(self.review_needs(self.cordelia), 1)
+
+        notification.date_created = timezone_now() - timedelta(days=100)
+        notification.save(update_fields=["date_created"])
+        self.assertEqual(self.review_needs(self.cordelia), [])
+
+    def test_request_closes_when_the_card_leaves_review_by_any_path(self) -> None:
+        for destination in (self.in_progress, self.done, self.columns[0]):
+            card = self.create_reviewed_card(column=self.review)
+            with mock.patch("zerver.actions.tasks.send_event_on_commit") as send_event:
+                self.move(self.iago, card, destination)
+
+            self.assertEqual(self.open_review_requests(), [])
+            self.assertEqual(self.review_needs(self.cordelia), [])
+            [call] = [
+                c for c in send_event.call_args_list if c.args[1]["type"] == "task_notification"
+            ]
+            check_task_notification_resolve("event", {**call.args[1], "id": 0})
+            self.assertEqual(call.args[2], [self.cordelia.id])
+            Task.objects.filter(id=card.id).delete()
+
+    def test_request_closes_when_the_card_is_moved_by_an_action(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        do_move_task(user_profile=self.hamlet, task=card, column=self.in_progress, position=None)
+
+        self.assertEqual(self.open_review_requests(), [])
+
+    def test_changing_the_reviewer_moves_the_request(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        self.login_user(self.hamlet)
+        result = self.client_patch(f"/json/tasks/{card.id}", {"reviewer_id": self.iago.id})
+        self.assert_json_success(result)
+
+        [notification] = self.open_review_requests()
+        self.assertEqual(notification.user_id, self.iago.id)
+        self.assertEqual(self.review_needs(self.cordelia), [])
+
+        result = self.client_patch(f"/json/tasks/{card.id}", {"clear_reviewer": "true"})
+        self.assert_json_success(result)
+        self.assertEqual(self.open_review_requests(), [])
+
+    def test_reviewer_approves_and_the_assignee_is_told(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        result = self.decide(self.cordelia, card, "approve")
+        self.assert_json_success(result)
+
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.done.id)
+        self.assertIsNotNone(card.completed_at)
+        self.assertEqual(self.open_review_requests(), [])
+        self.assertEqual(self.review_needs(self.cordelia), [])
+        history = TaskHistory.objects.filter(task=card, kind=TaskHistory.MOVED).first()
+        assert history is not None
+        self.assertEqual(history.acting_user_id, self.cordelia.id)
+        self.assertEqual(history.extra_data["to_column_name"], "Done")
+
+        [message] = self.notification_messages(self.othello)
+        self.assertIn(
+            f"@_**{self.cordelia.full_name}|{self.cordelia.id}** approved", message.content
+        )
+        self.assertIn("`GT-1 Lock the October feature list`", message.content)
+        self.assertIn(f"[Open the card]({self.hamlet.realm.url}/#tasks/{card.id})", message.content)
+
+    def test_reviewer_asks_for_changes_with_a_note(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        result = self.decide(self.cordelia, card, "request_changes", "Please add the pricing table")
+        self.assert_json_success(result)
+
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.in_progress.id)
+        self.assertIsNone(card.completed_at)
+        self.assertEqual(self.open_review_requests(), [])
+        note = TaskNote.objects.get(task=card)
+        self.assertEqual(note.author_id, self.cordelia.id)
+        self.assertEqual(note.content, "Please add the pricing table")
+
+        [message] = self.notification_messages(self.othello)
+        self.assertIn("asked for changes on", message.content)
+        self.assertIn("Please add the pricing table", message.content)
+
+    def test_a_failing_note_leaves_the_card_unmoved_and_the_request_open(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        with (
+            mock.patch("zerver.actions.tasks.add_task_note", side_effect=RuntimeError("boom")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.decide(self.cordelia, card, "request_changes", "Please add the pricing table")
+
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.review.id)
+        self.assertIsNone(card.completed_at)
+        self.assert_length(self.open_review_requests(), 1)
+        self.assertFalse(TaskNote.objects.filter(task=card).exists())
+        self.assertFalse(TaskHistory.objects.filter(task=card, kind=TaskHistory.MOVED).exists())
+        self.assertEqual(self.notification_messages(self.othello), [])
+
+    def test_decision_is_checked_on_the_card_as_it_is_now(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+        stale_card = Task.objects.get(id=card.id)
+
+        # Dragged out of review after the request loaded the card.
+        do_move_task(user_profile=self.hamlet, task=card, column=self.in_progress, position=None)
+        with self.assertRaisesRegex(JsonableError, "This card is not awaiting review."):
+            do_review_task(user_profile=self.cordelia, task=stale_card, approved=True, note="x")
+
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.in_progress.id)
+        self.assertFalse(TaskNote.objects.filter(task=card).exists())
+        self.assertEqual(self.notification_messages(self.othello), [])
+
+    def test_replaced_reviewer_can_no_longer_decide(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+        stale_card = Task.objects.get(id=card.id)
+
+        do_update_task(user_profile=self.hamlet, task=card, changes={"reviewer": self.iago})
+        with self.assertRaisesRegex(JsonableError, "Only the reviewer or an administrator"):
+            do_review_task(user_profile=self.cordelia, task=stale_card, approved=True, note=None)
+
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.review.id)
+
+    def test_second_decision_on_the_same_card_is_refused(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        result = self.decide(self.cordelia, card, "approve")
+        self.assert_json_success(result)
+        result = self.decide(self.iago, card, "request_changes", "too late")
+        self.assert_json_error(result, "This card is not awaiting review.")
+
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.done.id)
+        self.assertFalse(TaskNote.objects.filter(task=card).exists())
+        self.assert_length(self.notification_messages(self.othello), 1)
+
+    def test_setting_the_same_reviewer_again_asks_nobody_twice(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        self.login_user(self.hamlet)
+        result = self.client_patch(f"/json/tasks/{card.id}", {"reviewer_id": self.cordelia.id})
+        self.assert_json_success(result)
+
+        self.assert_length(self.open_review_requests(), 1)
+        self.assert_length(self.notification_messages(self.cordelia), 1)
+
+    def test_reviewer_change_together_with_a_move_out_of_review_asks_nobody(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        self.login_user(self.hamlet)
+        result = self.client_patch(
+            f"/json/tasks/{card.id}",
+            {"reviewer_id": self.iago.id, "column_id": self.in_progress.id},
+        )
+        self.assert_json_success(result)
+
+        self.assertEqual(self.open_review_requests(), [])
+        self.assertEqual(self.notification_messages(self.iago), [])
+
+    def test_reviewer_change_together_with_a_move_into_review_asks_the_new_reviewer_once(
+        self,
+    ) -> None:
+        card = self.create_reviewed_card()
+
+        self.login_user(self.hamlet)
+        result = self.client_patch(
+            f"/json/tasks/{card.id}",
+            {"reviewer_id": self.iago.id, "column_id": self.review.id},
+        )
+        self.assert_json_success(result)
+
+        [notification] = self.open_review_requests()
+        self.assertEqual(notification.user_id, self.iago.id)
+        self.assert_length(self.notification_messages(self.iago), 1)
+        self.assertEqual(self.notification_messages(self.cordelia), [])
+
+    def test_deactivated_reviewer_is_not_asked(self) -> None:
+        do_deactivate_user(self.cordelia, acting_user=None)
+
+        self.create_reviewed_card(column=self.review)
+
+        self.assertFalse(TaskNotification.objects.filter(kind=TaskNotification.REVIEW).exists())
+
+    def test_asking_for_changes_without_a_note_adds_no_note(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        result = self.decide(self.cordelia, card, "request_changes")
+        self.assert_json_success(result)
+
+        self.assertFalse(TaskNote.objects.filter(task=card).exists())
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.in_progress.id)
+        [message] = self.notification_messages(self.othello)
+        self.assertNotIn("```", message.content)
+
+    def test_note_in_the_message_cannot_mention_anyone(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+        mention = f"@**{self.hamlet.full_name}|{self.hamlet.id}**"
+
+        result = self.decide(self.cordelia, card, "request_changes", f"{mention} `x`")
+        self.assert_json_success(result)
+
+        [message] = self.notification_messages(self.othello)
+        self.assertIn(f"```text\n{mention} 'x'\n```", message.content)
+
+    def test_administrator_may_decide_for_the_reviewer(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        result = self.decide(self.iago, card, "approve")
+        self.assert_json_success(result)
+
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.done.id)
+
+    def test_nobody_else_may_decide(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+
+        # The creator and the assignee can move the card, but a review is
+        # not theirs to decide.
+        for user in (self.hamlet, self.othello, self.example_user("prospero")):
+            result = self.decide(user, card, "approve")
+            self.assert_json_error(
+                result, "Only the reviewer or an administrator can review this card."
+            )
+            result = self.decide(user, card, "request_changes", "no")
+            self.assert_json_error(
+                result, "Only the reviewer or an administrator can review this card."
+            )
+
+        card.refresh_from_db()
+        self.assertEqual(card.column_id, self.review.id)
+        self.assert_length(self.open_review_requests(), 1)
+        self.assertFalse(TaskNote.objects.exists())
+        self.assertEqual(self.notification_messages(self.othello), [])
+
+    def test_card_without_a_reviewer_or_outside_review_cannot_be_decided(self) -> None:
+        no_reviewer = do_create_task(
+            user_profile=self.hamlet, board=self.board, column=self.review, title="Unreviewed"
+        )
+        result = self.decide(self.iago, no_reviewer, "approve")
+        self.assert_json_error(result, "This card has no reviewer.")
+
+        in_progress = self.create_reviewed_card()
+        result = self.decide(self.cordelia, in_progress, "approve")
+        self.assert_json_error(result, "This card is not awaiting review.")
+        in_progress.refresh_from_db()
+        self.assertEqual(in_progress.column_id, self.in_progress.id)
+
+    def test_unknown_decision_or_card_is_rejected(self) -> None:
+        card = self.create_reviewed_card(column=self.review)
+        self.login_user(self.cordelia)
+
+        result = self.client_post(f"/json/tasks/{card.id}/review", {"decision": "maybe"})
+        self.assert_json_error_contains(result, "Invalid")
+        result = self.client_post("/json/tasks/99999/review", {"decision": "approve"})
+        self.assert_json_error(result, "Task does not exist.")
+
+    def test_nobody_is_told_when_the_assignee_is_the_reviewer_or_a_bot(self) -> None:
+        bot = self.example_user("default_bot")
+        own_card = do_create_task(
+            user_profile=self.hamlet,
+            board=self.board,
+            column=self.in_progress,
+            title="Own card",
+            assignee=self.iago,
+            reviewer=self.iago,
+        )
+        self.move(self.iago, own_card, self.review)
+        result = self.decide(self.iago, own_card, "approve")
+        self.assert_json_success(result)
+        self.assertEqual(self.notification_messages(self.iago), [])
+
+        bot_card = do_create_task(
+            user_profile=self.hamlet,
+            board=self.board,
+            column=self.review,
+            title="Bot card",
+            assignee=bot,
+            reviewer=self.cordelia,
+        )
+        result = self.decide(self.cordelia, bot_card, "approve")
+        self.assert_json_success(result)
+        self.assertEqual(self.notification_messages(bot), [])

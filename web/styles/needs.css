@@ -325,7 +325,8 @@
     padding: 0.2em 0.7em;
 }
 
-.needs-tag-approval {
+.needs-tag-approval,
+.needs-tag-card_review {
     background: var(--sj-tint-kaki);
 }
 

@@ -6,6 +6,7 @@ from typing import Any
 from django.db import models
 from django.db.models import Q
 from django.utils.timezone import now as timezone_now
+
 from zerver.models.agents import AgentJob, AgentProfile
 from zerver.models.messages import Message
 from zerver.models.realms import Realm
@@ -265,8 +266,13 @@ class TaskHistory(models.Model):
 
 TASK_NOTIFICATION_MENTION = "mention"
 TASK_NOTIFICATION_ASSIGNED = "assigned"
+TASK_NOTIFICATION_REVIEW = "review"
 
-TASK_NOTIFICATION_KINDS = [TASK_NOTIFICATION_MENTION, TASK_NOTIFICATION_ASSIGNED]
+TASK_NOTIFICATION_KINDS = [
+    TASK_NOTIFICATION_MENTION,
+    TASK_NOTIFICATION_ASSIGNED,
+    TASK_NOTIFICATION_REVIEW,
+]
 
 TASK_NOTIFICATION_KIND_CHOICES = [(kind, kind) for kind in TASK_NOTIFICATION_KINDS]
 
@@ -300,10 +306,13 @@ class TaskNote(models.Model):
 class TaskNotification(models.Model):
     """Something on a card that a member should look at: a note that
     mentions them, or the card being handed to them. It stays open, and
-    shows in their Needs-you list, until they open the card."""
+    shows in their Needs-you list, until they open the card. A review
+    request is the exception: it stays open until the card leaves the
+    review column, however often the reviewer opens the card."""
 
     MENTION = TASK_NOTIFICATION_MENTION
     ASSIGNED = TASK_NOTIFICATION_ASSIGNED
+    REVIEW = TASK_NOTIFICATION_REVIEW
 
     user = models.ForeignKey(UserProfile, on_delete=models.CASCADE, related_name="+")
     task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="notifications")

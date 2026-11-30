@@ -222,7 +222,13 @@ paths:
 
                           **Changes**: Before Zulip 12.0 (feature level ZF-4f1745),
                           the prefix was always `GT`.
-                    example: {"result": "success", "msg": "", "task_id": 1, "display_id": "GT-1"}
+                    example:
+                      {
+                        "result": "success",
+                        "msg": "",
+                        "task_id": 1,
+                        "display_id": "GT-1",
+                      }
         "400":
           description: Bad request.
           content:
@@ -879,6 +885,84 @@ paths:
                     description: |
                       A typical failed JSON response for when the card does not
                       exist, or the user cannot read the channel it came from:
+  /tasks/{task_id}/review:
+    post:
+      operationId: review-task
+      tags: ["task_board"]
+      summary: Approve a task card or ask for changes
+      description: |
+        Decide a card that waits in a review column. Only the card's reviewer
+        or an organization administrator can call this, and only for a card
+        that has a reviewer.
+
+        `approve` moves the card to the board's done column. `request_changes`
+        moves it to the board's second column, and saves the optional `note`
+        as a note on the card. Either way the move is recorded in the card's
+        history, the card's assignee gets a direct message from the
+        Notification Bot (unless the assignee is a bot or is the one
+        deciding), and the reviewer's `card_review` item in the
+        [Needs-you list](/api/list-needs) closes.
+
+        A card in a review column with a reviewer gives that reviewer a
+        `card_review` item when it enters the column, and the item closes
+        when the card leaves the column by any path.
+
+        **Changes**: New in Zulip 12.0 (feature level ZF-0b62ed).
+      parameters:
+        - name: task_id
+          in: path
+          schema:
+            type: integer
+          description: |
+            The ID of the card.
+          required: true
+          example: 3
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                decision:
+                  type: string
+                  enum:
+                    - approve
+                    - request_changes
+                  description: |
+                    `approve` or `request_changes`.
+                  example: request_changes
+                note:
+                  type: string
+                  description: |
+                    A note for the assignee, saved on the card in
+                    Zulip-flavored Markdown. Surrounding whitespace is
+                    removed, and the result must be between 1 and 10,000
+                    characters long. Used with either decision.
+                  example: Please add the pricing table.
+              required:
+                - decision
+      responses:
+        "200":
+          $ref: "#/components/responses/SimpleSuccess"
+        "400":
+          description: Bad request.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/CodedError"
+                  - example:
+                      {
+                        "code": "BAD_REQUEST",
+                        "msg": "Only the reviewer or an administrator can review this card.",
+                        "result": "error",
+                      }
+                    description: |
+                      A typical failed JSON response for when the user is
+                      neither the card's reviewer nor an administrator. The
+                      same error code is returned when the card has no
+                      reviewer, is not in a review column, or does not exist:
   /task_boards/{board_id}:
     patch:
       operationId: update-task-board

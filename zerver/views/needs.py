@@ -18,7 +18,9 @@ def list_needs(
     request: HttpRequest,
     user_profile: UserProfile,
     *,
-    kind: Literal["approval", "mention", "decision", "card_mention", "card_assigned", "reply"]
+    kind: Literal[
+        "approval", "mention", "decision", "card_mention", "card_assigned", "card_review", "reply"
+    ]
     | None = None,
     status: Literal["open", "resolved"] = "open",
     since: Literal["today"] | None = None,

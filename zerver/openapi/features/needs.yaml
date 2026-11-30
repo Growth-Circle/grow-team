@@ -21,6 +21,10 @@ paths:
         In Zulip 12.0 (feature level ZF-988a72), added the `broadcast` field
         of an item.
 
+        In Zulip 12.0 (feature level ZF-0b62ed), added the `card_review` kind
+        and count: a card in a review column that waits on your decision. It
+        stays open until the card leaves the review column.
+
         In Zulip 12.0 (feature level ZF-413f36), added the `raw_text` field
         of an item, and the `text` of a `mention` or `card_mention` item
         is now its first sentence after leading @-mentions.
@@ -45,7 +49,8 @@ paths:
 
             **Changes**: In Zulip 12.0 (feature level ZF-d81c47), added the
             `card_mention` and `card_assigned` kinds. In Zulip 12.0 (feature
-            level ZF-ba6c93), added the `reply` kind.
+            level ZF-ba6c93), added the `reply` kind. In Zulip 12.0 (feature
+            level ZF-0b62ed), added the `card_review` kind.
           schema:
             type: string
             enum:
@@ -54,6 +59,7 @@ paths:
               - decision
               - card_mention
               - card_assigned
+              - card_review
               - reply
         - name: status
           in: query
@@ -128,6 +134,7 @@ paths:
                   decision: 0
                   card_mention: 0
                   card_assigned: 0
+                  card_review: 0
                   reply: 0
                   all: 1
                 broadcast_counts:
@@ -136,6 +143,7 @@ paths:
                   decision: 0
                   card_mention: 0
                   card_assigned: 0
+                  card_review: 0
                   reply: 0
                   all: 0
         "400":
@@ -866,7 +874,7 @@ components:
           description:
             'One of "approval:<uuid>", "mcp_call:<uuid>", "decision:<job id>",
             "mention:<message id>", "card_mention:<notification id>", or
-            "card_assigned:<notification id>", or "reply:<channel recipient
+            "card_assigned:<notification id>", "card_review:<notification id>", or "reply:<channel recipient
             id>:<topic hash>". An "mcp_call" item is an
             approval (`kind` is `approval`) for a call that an external MCP
             client made to an Ask first tool.'
@@ -878,6 +886,7 @@ components:
             - decision
             - card_mention
             - card_assigned
+            - card_review
             - reply
           description: What kind of item this is.
         actor:
@@ -995,10 +1004,11 @@ components:
           nullable: true
           additionalProperties: false
           description: |
-            Only on a `card_mention` or `card_assigned` item: the task card
-            it is about. For `card_mention`, `text` is a plain-text excerpt of
-            the note; for `card_assigned`, it is the card's title. `actor` is
-            who wrote the note or made you responsible. null otherwise.
+            Only on a `card_mention`, `card_assigned` or `card_review` item:
+            the task card it is about. For `card_mention`, `text` is a
+            plain-text excerpt of the note; for the other two, it is the
+            card's title. `actor` is who wrote the note, made you
+            responsible, or moved the card to review. null otherwise.
 
             Open the card at `#tasks/<id>`.
           properties:
@@ -1156,6 +1166,13 @@ components:
           type: integer
           minimum: 0
           description: How many `card_assigned` items there are.
+        card_review:
+          type: integer
+          minimum: 0
+          description: |
+            How many `card_review` items there are.
+
+            **Changes**: New in Zulip 12.0 (feature level ZF-0b62ed).
         reply:
           type: integer
           minimum: 0
@@ -1170,6 +1187,7 @@ components:
         - decision
         - card_mention
         - card_assigned
+        - card_review
         - reply
         - all
     NeedsListResponse:

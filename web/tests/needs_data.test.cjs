@@ -161,6 +161,7 @@ run_test("the open list is fetched from the needs endpoint", async () => {
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 1,
         },
@@ -170,6 +171,7 @@ run_test("the open list is fetched from the needs endpoint", async () => {
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 2,
         },
@@ -191,6 +193,7 @@ run_test("today's done list asks for resolved items since today", async () => {
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 0,
         },
@@ -200,6 +203,7 @@ run_test("today's done list asks for resolved items since today", async () => {
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 0,
         },
@@ -412,6 +416,7 @@ run_test("the list parses card notifications and their card", async () => {
             decision: 0,
             card_mention: 1,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 1,
         },
@@ -421,6 +426,7 @@ run_test("the list parses card notifications and their card", async () => {
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 2,
         },
@@ -565,6 +571,7 @@ run_test("an approval of an external client's call keeps its exact action", asyn
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 1,
         },
@@ -574,6 +581,7 @@ run_test("an approval of an external client's call keeps its exact action", asyn
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 0,
         },
@@ -669,6 +677,26 @@ run_test("a reply is neither grouped like mentions nor marked done in bulk", () 
     assert.deepEqual(needs_data.resolvable_items_for_tab(items, "replies", show_all), []);
 });
 
+run_test("a review request is an approval tab item that is not marked done in bulk", () => {
+    const items = [
+        make_item({id: "approval:1", kind: "approval"}),
+        make_item({id: "card_review:2", kind: "card_review", task: card}),
+        make_item({id: "card_assigned:3", kind: "card_assigned", task: card}),
+    ];
+    assert.equal(needs_data.tab_for_kind("card_review"), "approval");
+    assert.equal(needs_data.tab_for_hash_arg("card_review"), "approval");
+    assert.deepEqual(
+        needs_data.items_for_tab(items, "approval", show_all).map((item) => item.id),
+        ["approval:1", "card_review:2"],
+    );
+    assert.ok(needs_data.is_card_kind("card_review"));
+    assert.ok(!needs_data.is_bulk_resolvable(items[1]));
+    assert.deepEqual(
+        needs_data.resolvable_items_for_tab(items, "all", show_all).map((item) => item.id),
+        ["card_assigned:3"],
+    );
+});
+
 run_test("the list parses a reply and its counts", async () => {
     next_response = {
         items: [make_item({id: "reply:5:abc", kind: "reply", stream_id: 5, topic: "Video", reply})],
@@ -678,6 +706,7 @@ run_test("the list parses a reply and its counts", async () => {
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 1,
             all: 1,
         },
@@ -687,6 +716,7 @@ run_test("the list parses a reply and its counts", async () => {
             decision: 0,
             card_mention: 0,
             card_assigned: 0,
+            card_review: 0,
             reply: 0,
             all: 0,
         },

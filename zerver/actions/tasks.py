@@ -21,6 +21,7 @@ from zerver.lib.exceptions import JsonableError
 from zerver.lib.markdown import MessageRenderingResult, markdown_convert
 from zerver.lib.mention import MentionBackend, MentionData, silent_mention_syntax_for_user
 from zerver.lib.tasks import (
+    check_can_review_task,
     realm_task_id_prefix,
     task_api_dict,
     task_event_audience,
@@ -143,6 +144,56 @@ def link_tasks_to_job(job: agents.AgentJob) -> None:
         send_task_event(task.realm, task, "update")
 
 
+def sync_review_requests(
+    task: Task, previous_column: TaskBoardColumn | None, actor: UserProfile
+) -> None:
+    """Keep the reviewer's Needs-you item in step with the card's column:
+    it opens when the card enters a review column and closes when the
+    card leaves one, whichever path moved it. Callers run this after the
+    card's column was saved."""
+    if previous_column is not None and previous_column.id == task.column_id:
+        return
+    if previous_column is not None and previous_column.is_review:
+        close_review_requests(task)
+    if task.column.is_review:
+        open_review_request(task, actor)
+
+
+def open_review_request(task: Task, actor: UserProfile) -> None:
+    """Ask the card's reviewer for a decision, unless there is none to
+    ask: no reviewer, a bot or deactivated reviewer, the reviewer moved the
+    card themselves, they cannot read it, or the request is already
+    open."""
+    reviewer = task.reviewer
+    if (
+        reviewer is None
+        or reviewer.is_bot
+        or not reviewer.is_active
+        or reviewer.id == actor.id
+        or not user_can_access_task(reviewer, task)
+        or TaskNotification.objects.filter(
+            user=reviewer, task=task, kind=TaskNotification.REVIEW, resolved_at__isnull=True
+        ).exists()
+    ):
+        return
+    notify_task_member(recipient=reviewer, task=task, actor=actor, kind=TaskNotification.REVIEW)
+
+
+def close_review_requests(task: Task) -> None:
+    user_ids = list(
+        TaskNotification.objects.filter(
+            task=task, kind=TaskNotification.REVIEW, resolved_at__isnull=True
+        ).values_list("user_id", flat=True)
+    )
+    if not user_ids:
+        return
+    TaskNotification.objects.filter(
+        task=task, kind=TaskNotification.REVIEW, resolved_at__isnull=True
+    ).update(resolved_at=timezone_now())
+    event = {"type": "task_notification", "op": "resolve", "task_id": task.id}
+    send_event_on_commit(task.realm, event, user_ids)
+
+
 def record_history(
     task: Task, acting_user: UserProfile | None, kind: str, extra_data: dict[str, Any]
 ) -> TaskHistory:
@@ -209,6 +260,7 @@ def do_create_task(
 
     send_task_event(realm, task, "add")
     notify_new_responsible(task=task, actor=user_profile)
+    sync_review_requests(task, None, user_profile)
     return task
 
 
@@ -275,6 +327,7 @@ def sync_agent_task(job: agents.AgentJob) -> None:
             },
         )
         notify_task_status_change(task, previous_column, column, bot)
+        sync_review_requests(task, previous_column, bot)
         send_task_event(task.realm, task, "update", task_id_prefix=task_id_prefix)
 
 
@@ -299,6 +352,21 @@ def do_move_task(
     column: TaskBoardColumn,
     position: float | None,
 ) -> Task:
+    return move_task(user_profile=user_profile, task=task, column=column, position=position)
+
+
+def move_task(
+    *,
+    user_profile: UserProfile,
+    task: Task,
+    column: TaskBoardColumn,
+    position: float | None,
+    sync_review: bool = True,
+) -> Task:
+    """The body of do_move_task, for a caller that already holds the
+    transaction it must commit with. A caller that passes
+    `sync_review=False` calls sync_review_requests itself, once the rest
+    of its changes are saved."""
     check_agent_task_move(task, column)
 
     previous_column = task.column
@@ -333,6 +401,8 @@ def do_move_task(
             },
         )
         notify_task_status_change(task, previous_column, column, user_profile)
+        if sync_review:
+            sync_review_requests(task, previous_column, user_profile)
 
     send_task_event(task.realm, task, "update")
     return task
@@ -344,10 +414,17 @@ def do_update_task(
     user_profile: UserProfile,
     task: Task,
     changes: dict[str, Any],
+    column: TaskBoardColumn | None = None,
+    position: float | None = None,
 ) -> Task:
+    """Apply `changes`, and a move to `column` or `position` in the same
+    transaction, so the reviewer is asked once, and only if the card is
+    still in review after the whole update."""
     if not changes:
         return task
 
+    previous_column = task.column
+    reviewer_changed = "reviewer" in changes and changes["reviewer"] != task.reviewer
     assignee_changed = "assignee" in changes and changes["assignee"] != task.assignee
     if assignee_changed:
         changes = {**changes, "agent_profile": agent_profile_for(changes["assignee"])}
@@ -368,6 +445,20 @@ def do_update_task(
         record_history(task, user_profile, TaskHistory.EDITED, {"fields": sorted(changes.keys())})
 
     send_task_event(task.realm, task, "update")
+
+    if column is not None or position is not None:
+        move_task(
+            user_profile=user_profile,
+            task=task,
+            column=column or previous_column,
+            position=position,
+            sync_review=False,
+        )
+    if task.column_id != previous_column.id:
+        sync_review_requests(task, previous_column, user_profile)
+    elif reviewer_changed and task.column.is_review:
+        close_review_requests(task)
+        open_review_request(task, user_profile)
     return task
 
 
@@ -426,6 +517,8 @@ def notify_task_member(
     with override_language(recipient.default_language):
         if kind == TaskNotification.MENTION:
             intro = _("{user} mentioned you in a note on {card}.")
+        elif kind == TaskNotification.REVIEW:
+            intro = _("{user} asked for your review of {card}.")
         else:
             intro = _("{user} made you responsible for {card}.")
         link_text = _("Open the card")
@@ -475,12 +568,79 @@ def notify_new_responsible(*, task: Task, actor: UserProfile) -> None:
 
 @transaction.atomic(durable=True)
 def do_resolve_task_notifications(*, user_profile: UserProfile, task: Task) -> None:
-    resolved_count = TaskNotification.objects.filter(
-        user=user_profile, task=task, resolved_at__isnull=True
-    ).update(resolved_at=timezone_now())
+    # A review request waits on a decision, not on a look at the card.
+    resolved_count = (
+        TaskNotification.objects.filter(user=user_profile, task=task, resolved_at__isnull=True)
+        .exclude(kind=TaskNotification.REVIEW)
+        .update(resolved_at=timezone_now())
+    )
     if resolved_count:
         event = {"type": "task_notification", "op": "resolve", "task_id": task.id}
         send_event_on_commit(task.realm, event, [user_profile.id])
+
+
+def fenced_text(text: str) -> str:
+    """Show user text as a code block, so it cannot mention anyone."""
+    return "```text\n" + text.replace("`", "'") + "\n```"
+
+
+def notify_review_decision(
+    *, task: Task, reviewer: UserProfile, approved: bool, note: str | None
+) -> None:
+    """Tell the card's assignee how the review went, by direct message
+    from the Notification Bot so a phone push or an email reaches them.
+    Nobody is told when they decided it themselves or the card has no
+    human assignee who can read it."""
+    assignee = task.assignee
+    if (
+        assignee is None
+        or assignee.is_bot
+        or assignee.id == reviewer.id
+        or not user_can_access_task(assignee, task)
+    ):
+        return
+    sender = get_system_bot(django_settings.NOTIFICATION_BOT, task.realm_id)
+    card = code_span(f"{realm_task_id_prefix(task.realm)}-{task.counter} {task.title}")
+    with override_language(assignee.default_language):
+        if approved:
+            intro = _("{user} approved {card}. It is done.")
+        else:
+            intro = _("{user} asked for changes on {card}. It is back in progress.")
+        link_text = _("Open the card")
+    content = intro.format(user=silent_mention_syntax_for_user(reviewer), card=card)
+    if note:
+        content += "\n\n" + fenced_text(note[:1000])
+    internal_send_private_message(
+        sender, assignee, f"{content}\n\n[{link_text}]({task_card_link(task)})"
+    )
+
+
+@transaction.atomic(durable=True)
+def do_review_task(
+    *, user_profile: UserProfile, task: Task, approved: bool, note: str | None
+) -> Task:
+    """The reviewer's decision on a card in review: approving moves it to
+    the done column, asking for changes moves it to the second column,
+    with the note saved on the card. The assignee is told either way.
+
+    The move, the note, the closing of the reviewer's Needs-you item and
+    the assignee's direct message commit together, and the events go out
+    on commit, so a failure in any step leaves the card where it was."""
+    # Decide on the card as it is now: another click, a drag out of review,
+    # or a new reviewer may have changed it since the caller loaded it.
+    task = Task.objects.select_for_update(of=("self",), no_key=True).get(id=task.id)
+    check_can_review_task(user_profile, task)
+    columns = list(TaskBoardColumn.objects.filter(board_id=task.board_id).order_by("order"))
+    column = _synced_column("completed" if approved else "running", columns)
+    if column is None:
+        raise JsonableError(_("This board has no column to move the card to."))
+    check_agent_task_move(task, column)
+
+    task = move_task(user_profile=user_profile, task=task, column=column, position=None)
+    if note:
+        add_task_note(user_profile=user_profile, task=task, content=note)
+    notify_review_decision(task=task, reviewer=user_profile, approved=approved, note=note)
+    return task
 
 
 @dataclass
@@ -491,6 +651,12 @@ class AddedTaskNote:
 
 @transaction.atomic(durable=True)
 def do_add_task_note(*, user_profile: UserProfile, task: Task, content: str) -> AddedTaskNote:
+    return add_task_note(user_profile=user_profile, task=task, content=content)
+
+
+def add_task_note(*, user_profile: UserProfile, task: Task, content: str) -> AddedTaskNote:
+    """The body of do_add_task_note, for a caller that already holds the
+    transaction it must commit with."""
     rendering_result = render_task_note(content=content, realm=task.realm, author=user_profile)
     note = TaskNote.objects.create(
         task=task,
