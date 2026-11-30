@@ -75,6 +75,15 @@ def valid_grant(grant: MCPAccessGrant, request: HttpRequest) -> bool:
     )
 
 
+def revoke_user_grants(user_profile: UserProfile) -> None:
+    """Connections hold no password or API key, so changing either has to cut
+    them off explicitly; the member approves them again if they still want
+    them."""
+    MCPAccessGrant.objects.filter(user=user_profile, revoked_at__isnull=True).update(
+        revoked_at=now()
+    )
+
+
 @sensitive_variables()
 def issue_token(grant: MCPAccessGrant, kind: str, lifetime: timedelta) -> str:
     token = "gtm_" + secrets.token_urlsafe(48)

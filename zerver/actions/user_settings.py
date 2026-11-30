@@ -20,6 +20,7 @@ from zerver.lib.cache import (
 )
 from zerver.lib.create_user import get_display_email_address
 from zerver.lib.i18n import get_language_name
+from zerver.lib.mcp_access import revoke_user_grants
 from zerver.lib.queue import queue_event_on_commit
 from zerver.lib.send_email import FromAddress, clear_scheduled_emails, send_email
 from zerver.lib.timezone import canonicalize_timezone
@@ -209,6 +210,7 @@ def do_change_password(user_profile: UserProfile, password: str, commit: bool = 
     user_profile.set_password(password)
     if commit:
         user_profile.save(update_fields=["password"])
+    revoke_user_grants(user_profile)
 
     # Imported here to prevent import cycles
     from zproject.backends import RateLimitedAuthenticationByUsername
@@ -327,6 +329,7 @@ def do_regenerate_api_key(user_profile: UserProfile, acting_user: UserProfile) -
     # because the on-save handler for flushing the UserProfile object
     # in zerver/lib/cache.py only has access to the new API key.
     cache_delete(user_profile_by_api_key_cache_key(old_api_key))
+    revoke_user_grants(user_profile)
 
     event_time = timezone_now()
     RealmAuditLog.objects.create(

@@ -4,23 +4,26 @@ import json
 import os
 import struct
 import zlib
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+from django.core.management import call_command
 from django.db import connection
 from django.http import HttpResponse
 from django.test import Client
 from django.utils.timezone import now
 from typing_extensions import override
 
+from zerver.actions.user_settings import do_change_password, do_regenerate_api_key
 from zerver.lib.mcp_access import audit
 from zerver.lib.mcp_pending import argument_digest
 from zerver.lib.mcp_policy import ASK_FIRST, AUTO, OFF, set_policies
 from zerver.lib.mcp_tools import MAX_BASE64_LENGTH, TOOLS
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.lib.test_helpers import ratelimit_rule
+from zerver.lib.test_helpers import ratelimit_rule, stdout_suppressed
 from zerver.models import (
     AgentRealmSettings,
     MCPAccessAudit,
@@ -675,6 +678,35 @@ class MCPAccessTests(ZulipTestCase):
         self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
         grant = MCPAccessGrant.objects.get(user=self.user)
         self.assertIsNone(grant.last_used_at)
+
+    def assert_change_revokes_only_own_connections(self, change: Callable[[], object]) -> None:
+        token = self.manual()
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 200)
+        self.login_user(self.example_user("cordelia"))
+        other_token = self.manual()
+        change()
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+        self.assertEqual(self.rpc(other_token, "tools/list").status_code, 200)
+
+    def test_changing_password_revokes_the_users_connections(self) -> None:
+        # AC-MCPA-001
+        self.assert_change_revokes_only_own_connections(
+            lambda: do_change_password(self.user, "new-password")
+        )
+
+    def test_the_change_password_command_revokes_the_users_connections(self) -> None:
+        def change() -> None:
+            with mock.patch("getpass.getpass", return_value="Str0ng-new-passphrase!"):
+                call_command("change_password", self.user.delivery_email, "--realm", "zulip")
+
+        with stdout_suppressed():
+            self.assert_change_revokes_only_own_connections(change)
+
+    def test_regenerating_the_api_key_revokes_the_users_connections(self) -> None:
+        # AC-MCPA-001
+        self.assert_change_revokes_only_own_connections(
+            lambda: do_regenerate_api_key(self.user, self.user)
+        )
 
     def test_connection_management_is_personal(self) -> None:
         self.manual()
