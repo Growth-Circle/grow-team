@@ -646,7 +646,11 @@ Ganti password melalui reset email setelah masuk.
 `backup.sh` menyimpan database, uploads, pengaturan Zulip, konfigurasi host, dan checksum.
 Arsip mengandung credentials; direktori backup memakai mode `0700`.
 Backup harian tersimpan di VPS dan, setelah `grow-team-offsite-backup.timer` aktif, juga di Cloudflare R2 (lihat bawah).
-Tidak ada penghapusan backup lokal otomatis; periksa kapasitas disk secara berkala.
+
+**Retensi.** Setelah backup baru lengkap dan checksum-nya lolos, `backup.sh` menghapus set lama dan hanya menyisakan `BACKUP_KEEP` set terbaru (default 14, termasuk yang baru dibuat).
+Yang dihitung dan dihapus hanya direktori `<YYYYMMDDTHHMMSSZ>-zulip.<8 karakter>` di `/var/backups/grow-team` yang punya `SHA256SUMS`; file atau direktori lain, symlink, dan sisa backup gagal (tanpa `SHA256SUMS`) tidak disentuh.
+Bila backup gagal di tengah jalan, tidak ada yang dihapus. `BACKUP_KEEP` yang bukan angka positif memunculkan peringatan di journal dan melewati pemangkasan.
+Atur lewat `BACKUP_KEEP=<jumlah>` di `/etc/grow-team/offsite-backup.env` (atau environment unit). Sisa backup gagal dibersihkan manual.
 
 ```bash
 sudo /opt/grow-team/deploy/backup.sh

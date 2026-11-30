@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -53,7 +54,10 @@ class BackupScriptTest(unittest.TestCase):
         self.script = self.root / "opt/grow-team/deploy/backup.sh"
         self.script.write_text(script)
         self.script.chmod(0o700)
-        self.write_executable("bin/date", "#!/bin/sh\nprintf '20260922T120000Z\\n'\n")
+        self.write_executable(
+            "bin/date", "#!/bin/sh\nprintf '%s\\n' \"${BACKUP_TEST_STAMP:-20260922T120000Z}\"\n"
+        )
+        self.env_file = self.root / "offsite-backup.env"
         self.write_executable(
             "manage.py",
             """#!/usr/bin/env python3
@@ -96,9 +100,13 @@ else:
         path.write_text(content)
         path.chmod(0o700)
 
-    def run_backup(self, *, fail: bool = False) -> subprocess.CompletedProcess[str]:
+    def run_backup(
+        self, *, fail: bool = False, **settings: str
+    ) -> subprocess.CompletedProcess[str]:
         env = {
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if k != "BACKUP_KEEP"},
+            "BACKUP_ENV": str(self.env_file),
+            **settings,
             "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
             "BACKUP_TEST_ROOT": str(self.root),
             "BACKUP_TEST_PATHS": str(self.root / "paths"),
@@ -164,6 +172,92 @@ else:
             result = self.run_backup()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "paths").exists())
+
+    def make_old_backup(self, name: str, *, complete: bool = True) -> Path:
+        directory = self.backups / name
+        directory.mkdir(parents=True)
+        (directory / "zulip.tar.gz").write_text(name)
+        if complete:
+            (directory / "SHA256SUMS").write_text("")
+        return directory
+
+    def test_prune_keeps_newest_sets_and_the_new_backup(self) -> None:
+        old = [
+            self.make_old_backup(f"2026090{day}T040000Z-zulip.abcd123{day}") for day in range(1, 6)
+        ]
+        result = self.run_backup(BACKUP_KEEP="3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        remaining = {path.name for path in self.backups.iterdir()}
+        self.assertEqual(len(remaining), 3)
+        self.assertEqual(remaining & {path.name for path in old}, {old[3].name, old[4].name})
+        new = Path(result.stdout.splitlines()[-1].removeprefix("Backup: "))
+        self.assertTrue(new.is_dir())
+        self.assertNotIn(new.name, {path.name for path in old})
+
+    def test_prune_defaults_to_fourteen_and_reads_keep_from_env_file(self) -> None:
+        for day in range(1, 21):
+            self.make_old_backup(f"202609{day:02d}T040000Z-zulip.abcd1234")
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(list(self.backups.iterdir())), 14)
+        self.env_file.write_text("BACKUP_KEEP=2\n")
+        result = self.run_backup(BACKUP_TEST_STAMP="20260923T120000Z")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(list(self.backups.iterdir())), 2)
+
+    def test_keep_with_leading_zero_is_decimal(self) -> None:
+        for keep, expected in (("014", 14), ("08", 8)):
+            with self.subTest(keep=keep):
+                shutil.rmtree(self.backups, ignore_errors=True)
+                for day in range(1, 21):
+                    self.make_old_backup(f"202609{day:02d}T040000Z-zulip.abcd1234")
+                result = self.run_backup(BACKUP_KEEP=keep)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(list(self.backups.iterdir())), expected)
+
+    def test_env_file_keep_accepts_export_prefix_and_crlf(self) -> None:
+        for day in range(1, 6):
+            self.make_old_backup(f"2026090{day}T040000Z-zulip.abcd1234")
+        self.env_file.write_bytes(b"export BACKUP_KEEP='2'\r\n")
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(list(self.backups.iterdir())), 2)
+
+    def test_prune_only_touches_backup_named_complete_directories(self) -> None:
+        old = self.make_old_backup("20260101T000000Z-zulip.abcd1234")
+        incomplete = self.make_old_backup("20260102T000000Z-zulip.abcd1234", complete=False)
+        decoys = [
+            self.make_old_backup("notes"),
+            self.make_old_backup("20260103T000000Z-zulip.abcd1234.keep"),
+            self.make_old_backup("20260103T000000Z-zulip.short"),
+            self.make_old_backup("precious-zulip.abcd1234"),
+        ]
+        plain_file = self.backups / "20260104T000000Z-zulip.abcd1234"
+        plain_file.write_text("a file, not a set")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "SHA256SUMS").write_text("")
+        link = self.backups / "20260105T000000Z-zulip.abcd1234"
+        link.symlink_to(outside)
+        result = self.run_backup(BACKUP_KEEP="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists())
+        for survivor in (incomplete, *decoys, plain_file, link, outside / "SHA256SUMS"):
+            self.assertTrue(survivor.exists() or survivor.is_symlink(), survivor)
+
+    def test_invalid_keep_warns_and_prunes_nothing(self) -> None:
+        old = self.make_old_backup("20260101T000000Z-zulip.abcd1234")
+        for index, keep in enumerate(("0", "abc", "-1")):
+            result = self.run_backup(BACKUP_KEEP=keep, BACKUP_TEST_STAMP=f"2026092{index}T120000Z")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("BACKUP_KEEP must be a positive number", result.stderr)
+            self.assertTrue(old.exists())
+
+    def test_failed_backup_prunes_nothing(self) -> None:
+        old = [self.make_old_backup(f"2026090{day}T040000Z-zulip.abcd1234") for day in range(1, 4)]
+        failed = self.run_backup(fail=True, BACKUP_KEEP="1")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertTrue(all(path.exists() for path in old))
 
 
 if __name__ == "__main__":
