@@ -20,7 +20,7 @@ from zerver.lib.mcp_pending import argument_digest
 from zerver.lib.mcp_policy import ASK_FIRST, AUTO, OFF, set_policies
 from zerver.lib.mcp_tools import MAX_BASE64_LENGTH, TOOLS
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.lib.test_helpers import ratelimit_rule
+from zerver.lib.test_helpers import ratelimit_rule, read_test_image_file
 from zerver.models import (
     AgentRealmSettings,
     MCPAccessAudit,
@@ -345,6 +345,68 @@ class MCPAccessTests(ZulipTestCase):
             },
         )
         self.assertEqual(output["filename"], "chart.png")
+
+    def jpeg_with_thumbnail(self) -> bytes:
+        # An EXIF-style segment that carries a whole image of its own, with
+        # its own end marker, ahead of the main image's data.
+        thumbnail = read_test_image_file("img.jpg")
+        segment = b"\xff\xe1" + struct.pack(">H", len(thumbnail) + 2) + thumbnail
+        main = read_test_image_file("orientation.jpg")
+        return main[:2] + segment + main[2:]
+
+    def test_upload_file_accepts_images_with_trailing_bytes(self) -> None:
+        # AC-MCPT-004
+        token = self.manual(write=True)
+        motion_video = b"\x00\x00\x00\x18ftypmp42" + os.urandom(500)
+        for content_type, filename in (
+            ("image/jpeg", "img.jpg"),
+            ("image/jpeg", "cmyk.jpg"),
+            ("image/gif", "img.gif"),
+            ("image/gif", "animated_img.gif"),
+        ):
+            image = read_test_image_file(filename)
+            for content in (image, image + motion_video, image + b"\x00" * 3):
+                output = self.call(
+                    token,
+                    "upload_file",
+                    {
+                        "filename": "photo",
+                        "content_type": content_type,
+                        "content_base64": base64.b64encode(content).decode(),
+                    },
+                )
+                self.assertTrue(output["url"].startswith("/user_uploads/"), (content_type, output))
+
+    def test_upload_file_still_rejects_cut_off_jpeg_and_gif(self) -> None:
+        # AC-MCPT-004
+        from zerver.lib.mcp_tools import image_is_complete
+
+        for content_type, image in (
+            ("image/jpeg", read_test_image_file("img.jpg")),
+            ("image/jpeg", self.jpeg_with_thumbnail()),
+            ("image/gif", read_test_image_file("img.gif")),
+            ("image/gif", read_test_image_file("animated_img.gif")),
+        ):
+            self.assertTrue(image_is_complete(image, content_type))
+            # Every shorter prefix is a cut-off file, including one that
+            # ends inside an embedded thumbnail that has its own end marker.
+            for length in range(len(image)):
+                self.assertFalse(
+                    image_is_complete(image[:length], content_type), (content_type, length)
+                )
+            self.assertFalse(image_is_complete(b"\x00" + image, content_type))
+
+        token = self.manual(write=True)
+        image = self.jpeg_with_thumbnail()
+        message = self.upload_error(
+            token,
+            {
+                "filename": "photo.jpg",
+                "content_type": "image/jpeg",
+                "content_base64": base64.b64encode(image[: len(image) - 5]).decode(),
+            },
+        )
+        self.assertIn("ends early", message)
 
     def test_upload_file_does_not_decode_other_types(self) -> None:
         token = self.manual(write=True)
