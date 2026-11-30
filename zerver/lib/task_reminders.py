@@ -7,6 +7,10 @@ message from the Notification Bot while the workspace's own clock is between
 On Mondays the same message also says how many of the member's open cards
 have no due date, and a member with only such cards gets a message with just
 that line.
+
+Every day the message also lists the member's open cards that nobody has
+touched for more than a week, so a card that stalled is not forgotten. A
+member with only such cards gets a message with just that section.
 """
 
 from dataclasses import dataclass
@@ -14,7 +18,7 @@ from datetime import date, datetime, time, timedelta
 
 from django.conf import settings as django_settings
 from django.db import transaction
-from django.db.models import QuerySet
+from django.db.models import Max, Q, QuerySet
 from django.utils.translation import gettext as _
 from django.utils.translation import override as override_language
 
@@ -37,6 +41,12 @@ REMINDER_END_HOUR = 10
 # A long list stops being a reminder; the rest is one click away on My tasks.
 MAX_LISTED_CARDS = 10
 
+# A card whose last change is exactly this old is not stale yet.
+STALE_AFTER_DAYS = 7
+
+# The stale section is a nudge, not a second list of everything.
+MAX_LISTED_STALE_CARDS = 5
+
 
 @dataclass
 class DueCard:
@@ -48,9 +58,18 @@ class DueCard:
 
 
 @dataclass
+class StaleCard:
+    task: Task
+    days_unchanged: int
+
+
+@dataclass
 class TaskReminder:
     user: UserProfile
     cards: list[DueCard]
+    # Open cards with no change for more than STALE_AFTER_DAYS, the longest
+    # untouched first, not repeating the cards above.
+    stale_cards: list[StaleCard]
     # Open cards with no due date. Only counted on Mondays.
     no_due_date_count: int
     # The workspace's date that this reminder is for.
@@ -84,12 +103,21 @@ def _next_midnight(local_now: datetime) -> datetime:
     return datetime.combine(local_now.date() + timedelta(days=1), time.min, tzinfo=local_now.tzinfo)
 
 
+def _last_change(task: Task) -> datetime:
+    # Adding a note does not touch last_updated, so the latest note, annotated
+    # by the caller, is the only trace of it on the card.
+    return max(task.last_updated, getattr(task, "latest_note_at", None) or task.last_updated)
+
+
 def reminders_to_send(realm: Realm) -> list[TaskReminder]:
     """Who gets a reminder now, and for which cards. Empty before 07:00 on
     the workspace's clock, and from 10:00 on. A member already reminded
     today, a member with nothing due, and a card in a channel its assignee
     cannot read are all left out. On Mondays a member whose only open cards
-    have no due date is included too, for the count of those cards."""
+    have no due date is included too, for the count of those cards. So is a
+    member whose only cards to mention are stale ones. A card's last change
+    is its last edit, move or completion, or its latest note if that is
+    newer."""
     local_now = realm_local_now(realm)
     if not time(REMINDER_HOUR, 0) <= local_now.time() < time(REMINDER_END_HOUR, 0):
         return []
@@ -118,8 +146,31 @@ def reminders_to_send(realm: Realm) -> list[TaskReminder]:
         else {}
     )
 
+    stale_cutoff = local_now - timedelta(days=STALE_AFTER_DAYS)
+    stale_tasks = (
+        open_tasks.filter(Q(due_at__isnull=True) | Q(due_at__gte=_next_midnight(local_now)))
+        .annotate(latest_note_at=Max("notes__date_created"))
+        .filter(last_updated__lt=stale_cutoff)
+        .filter(Q(latest_note_at__isnull=True) | Q(latest_note_at__lt=stale_cutoff))
+    )
+    stale_by_user = {
+        user_id: sorted(
+            (
+                StaleCard(
+                    task=task,
+                    days_unchanged=(
+                        today - _last_change(task).astimezone(local_now.tzinfo).date()
+                    ).days,
+                )
+                for task in user_tasks
+            ),
+            key=lambda card: (-card.days_unchanged, card.task.id),
+        )
+        for user_id, user_tasks in _readable_tasks_by_user(stale_tasks).items()
+    }
+
     reminders = []
-    for user_id in due_by_user.keys() | no_due_by_user.keys():
+    for user_id in due_by_user.keys() | no_due_by_user.keys() | stale_by_user.keys():
         user_tasks = due_by_user.get(user_id, [])
         cards = []
         for task in user_tasks:
@@ -129,10 +180,17 @@ def reminders_to_send(realm: Realm) -> list[TaskReminder]:
                 DueCard(task=task, days_overdue=max(0, (today - due_date).days), due_date=due_date)
             )
         no_due_tasks = no_due_by_user.get(user_id, [])
-        user = (user_tasks or no_due_tasks)[0].assignee
+        stale_cards = stale_by_user.get(user_id, [])
+        user = (user_tasks or no_due_tasks or [card.task for card in stale_cards])[0].assignee
         assert user is not None
         reminders.append(
-            TaskReminder(user=user, cards=cards, date=today, no_due_date_count=len(no_due_tasks))
+            TaskReminder(
+                user=user,
+                cards=cards,
+                stale_cards=stale_cards,
+                date=today,
+                no_due_date_count=len(no_due_tasks),
+            )
         )
     return sorted(reminders, key=lambda reminder: reminder.user.id)
 
@@ -159,8 +217,25 @@ def reminder_content(reminder: TaskReminder) -> str:
             hidden = len(reminder.cards) - MAX_LISTED_CARDS
             if hidden > 0:
                 lines.append(_("And {count} more.").format(count=hidden))
+        if reminder.stale_cards:
+            if lines:
+                lines.append("")
+            lines += [
+                _("These cards have had no change for more than {days} days:").format(
+                    days=STALE_AFTER_DAYS
+                ),
+                "",
+            ]
+            for stale in reminder.stale_cards[:MAX_LISTED_STALE_CARDS]:
+                title = code_span(f"{prefix}-{stale.task.counter} {stale.task.title}")
+                unchanged = _("No change for {days} days").format(days=stale.days_unchanged)
+                link = f"[{_('Open the card')}]({task_card_link(stale.task)})"
+                lines.append(f"* {title} · {unchanged} · {link}")
+            hidden = len(reminder.stale_cards) - MAX_LISTED_STALE_CARDS
+            if hidden > 0:
+                lines.append(_("And {count} more.").format(count=hidden))
         if reminder.no_due_date_count:
-            if reminder.cards:
+            if lines:
                 lines.append("")
             lines.append(
                 _("{count} of your open tasks have no due date.").format(

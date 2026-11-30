@@ -7894,6 +7894,14 @@ msgstr ""
 "Webhook aktivitas tidak bisa mengirim event {event} setelah {attempts} "
 "percobaan ({reason}). Event itu tidak terkirim."
 
+#, python-brace-format
+msgid "These cards have had no change for more than {days} days:"
+msgstr "Kartu ini sudah lebih dari {days} hari tidak berubah:"
+
+#, python-brace-format
+msgid "No change for {days} days"
+msgstr "Tidak berubah {days} hari"
+
 #~ msgid "Avatar"
 #~ msgstr "Avatar"
 
