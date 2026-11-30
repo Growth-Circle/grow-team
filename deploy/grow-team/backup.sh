@@ -13,6 +13,7 @@ env_value() {
     [ -r "$env_file" ] || return 0
     sed -En "s/^(export )?$1=//p" "$env_file" | tail -n 1 | tr -d "\"'\r"
 }
+recipient=${AGE_RECIPIENT:-$(env_value AGE_RECIPIENT)}
 keep=${BACKUP_KEEP:-$(env_value BACKUP_KEEP)}
 keep=${keep:-14}
 
@@ -29,23 +30,36 @@ backup_dir=$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-zulip.XXXXXXXX")
    /home/zulip/deployments/current/manage.py backup --output="$staging/zulip.tar.gz" >&2
    cat "$staging/zulip.tar.gz"' >"$backup_dir/zulip.tar.gz.partial"
 mv -- "$backup_dir/zulip.tar.gz.partial" "$backup_dir/zulip.tar.gz"
-tar -C / -czf "$backup_dir/operations.tar.gz" \
-    etc/grow-team opt/grow-team/deploy \
-    etc/systemd/system/grow-team.service \
-    etc/systemd/system/grow-team.slice \
-    etc/systemd/system/grow-team-docker.service \
-    etc/systemd/system/grow-team-cloudflared.service \
-    etc/systemd/system/grow-team-ai-tunnel.service \
-    etc/systemd/system/grow-team-backup.service \
-    etc/systemd/system/grow-team-backup.timer \
-    etc/systemd/system/grow-team-agent-reconcile.service \
-    etc/systemd/system/grow-team-agent-reconcile.timer \
+operations_paths=(
+    etc/grow-team opt/grow-team/deploy
+    etc/systemd/system/grow-team.service
+    etc/systemd/system/grow-team.slice
+    etc/systemd/system/grow-team-docker.service
+    etc/systemd/system/grow-team-cloudflared.service
+    etc/systemd/system/grow-team-ai-tunnel.service
+    etc/systemd/system/grow-team-backup.service
+    etc/systemd/system/grow-team-backup.timer
+    etc/systemd/system/grow-team-agent-reconcile.service
+    etc/systemd/system/grow-team-agent-reconcile.timer
     etc/systemd/system/grow-team-agent-loop.service
-chmod 600 "$backup_dir"/*.tar.gz
+)
+# etc/grow-team holds secrets, so with a recipient the archive is streamed
+# through age and never exists on disk as plaintext.
+if [ -n "$recipient" ]; then
+    operations=operations.tar.gz.age
+    tar -C / -czf - "${operations_paths[@]}" \
+        | age --encrypt --recipient "$recipient" --output "$backup_dir/$operations.partial"
+    mv -- "$backup_dir/$operations.partial" "$backup_dir/$operations"
+else
+    operations=operations.tar.gz
+    echo "backup: warning: AGE_RECIPIENT is not set; $operations is stored unencrypted and contains /etc/grow-team/secrets." >&2
+    tar -C / -czf "$backup_dir/$operations" "${operations_paths[@]}"
+fi
+chmod 600 "$backup_dir/zulip.tar.gz" "$backup_dir/$operations"
 tar -tzf "$backup_dir/zulip.tar.gz" >"$backup_dir/files.txt"
 (
     cd "$backup_dir"
-    sha256sum zulip.tar.gz operations.tar.gz >SHA256SUMS
+    sha256sum zulip.tar.gz "$operations" >SHA256SUMS
     sha256sum --check SHA256SUMS
 )
 
