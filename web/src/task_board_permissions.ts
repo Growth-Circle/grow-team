@@ -27,3 +27,13 @@ export function can_edit_task(task: Task): boolean {
 export function can_move_task(task: Task): boolean {
     return !current_user.is_guest || can_edit_task(task);
 }
+
+// Mirrors check_can_review_task in zerver/lib/tasks.py: only the reviewer,
+// or an administrator, decides a card that waits in a review column.
+export function can_review_task(task: Task, column_is_review: boolean): boolean {
+    return (
+        column_is_review &&
+        task.reviewer_id !== null &&
+        (current_user.is_admin || task.reviewer_id === current_user.user_id)
+    );
+}

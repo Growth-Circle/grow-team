@@ -9,7 +9,7 @@ const stream_data = mock_esm("../src/stream_data");
 const sub_store = mock_esm("../src/sub_store");
 
 const {set_current_user} = zrequire("state_data");
-const {can_edit_task, can_move_task} = zrequire("task_board_permissions");
+const {can_edit_task, can_move_task, can_review_task} = zrequire("task_board_permissions");
 
 const current_user = {user_id: 10, is_admin: false, is_guest: false};
 set_current_user(current_user);
@@ -116,5 +116,28 @@ run_test("moving is allowed exactly where the server allows it", () => {
                 assert.equal(can_move_task(task), server_allows);
             }
         }
+    }
+});
+
+run_test("the reviewer or an administrator can review a card in review", () => {
+    reset();
+    assert.equal(can_review_task(make_task({reviewer_id: 10}), true), true);
+    assert.equal(can_review_task(make_task(), true), false);
+    current_user.is_admin = true;
+    assert.equal(can_review_task(make_task(), true), true);
+});
+
+run_test("a card outside review or without a reviewer cannot be reviewed", () => {
+    reset();
+    assert.equal(can_review_task(make_task({reviewer_id: 10}), false), false);
+    current_user.is_admin = true;
+    assert.equal(can_review_task(make_task({reviewer_id: null}), true), false);
+    assert.equal(can_review_task(make_task({reviewer_id: null}), false), false);
+});
+
+run_test("the assignee and the creator cannot review their own card", () => {
+    reset();
+    for (const role of ["creator_id", "assignee_id"]) {
+        assert.equal(can_review_task(make_task({[role]: 10}), true), false, role);
     }
 });
