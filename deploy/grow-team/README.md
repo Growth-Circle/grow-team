@@ -261,9 +261,20 @@ Tanpa `/data/agent-artifacts`, server menolak hasil job dan job berakhir `interr
 
 `grow-team-agent-loop.service` menjalankan satu proses panjang di container Zulip.
 Proses ini mengirim hasil job ke percakapan dan mengulang webhook aktivitas setiap 15 detik.
-Pasang `agent-loop.sh`, `agent-loop-stop.sh`, dan `agent_loop.py` di `/opt/grow-team/deploy`, dan unit dari `systemd/` di `/etc/systemd/system`.
+Reconcile jalan lebih dulu, lalu webhook; tiap job punya batas waktu sendiri (90 dan 60 detik), dan webhook paling banyak 5 percobaan per putaran, jadi receiver yang diam tidak menahan reconcile.
+Bila socket Docker belum ada, `agent-loop.sh` menunggu dan mencoba lagi tiap 5 detik, bukan membuat unit mati.
+Bila unit gagal (mati terus-menerus sampai batas restart), systemd menjalankan `grow-team-failure-alert@grow-team-agent-loop.service`, yang mengirim DM ke owner workspace lewat `disk-guard.sh unit-failed`, paling sering sekali per jam per unit.
+Pasang `agent-loop.sh`, `agent-loop-stop.sh`, `agent_loop.py`, dan `disk-guard.sh` di `/opt/grow-team/deploy`, dan unit dari `systemd/` di `/etc/systemd/system`.
 Timer `grow-team-agent-reconcile.timer` dan `grow-team-activity-webhooks.timer` harus tetap mati. Keduanya memboot Django tiap 15 detik dan memakai sekitar 100% CPU.
-Tanpa timer ini, job selesai tetapi jawabannya tertahan pada status `verifying`.
+Tanpa proses ini, job selesai tetapi jawabannya tertahan pada status `verifying`.
+
+```bash
+sudo install -m 0755 deploy/grow-team/agent-loop.sh deploy/grow-team/agent-loop-stop.sh deploy/grow-team/agent_loop.py deploy/grow-team/disk-guard.sh /opt/grow-team/deploy/
+sudo install -m 0644 deploy/grow-team/systemd/grow-team-agent-loop.service 'deploy/grow-team/systemd/grow-team-failure-alert@.service' /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart grow-team-agent-loop.service
+systemctl show grow-team-agent-loop.service -p OnFailure,ActiveState
+```
 
 ### Pengingat tugas pagi
 
@@ -347,12 +358,10 @@ Pasang setelah rilis dengan migrasi `0849` berjalan. File secret harus sudah ada
 #      SETTING_SANJI_ACTIVITY_WEBHOOK_URL: "<url webhook>"
 sudo /opt/grow-team/deploy/compose.sh config --quiet
 sudo /opt/grow-team/deploy/compose.sh up -d --no-deps --no-build --wait --wait-timeout 300 zulip
-# 2. Timer ulangan.
-sudo install -m 0755 deploy/grow-team/send-activity-webhooks.sh /opt/grow-team/deploy/
-sudo install -m 0644 deploy/grow-team/systemd/grow-team-activity-webhooks.service   deploy/grow-team/systemd/grow-team-activity-webhooks.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now grow-team-activity-webhooks.timer
-systemctl list-timers grow-team-activity-webhooks.timer
+# 2. Ulangan. Dijalankan oleh grow-team-agent-loop.service (lihat "Agent loop" di atas);
+#    jangan aktifkan grow-team-activity-webhooks.timer.
+systemctl is-active grow-team-agent-loop.service
+systemctl is-enabled grow-team-activity-webhooks.timer   # harus disabled
 ```
 
 Smoke: minta anggota itu di-mention di topik uji, lalu periksa baris outbox terakhir (tanpa isi payload):
