@@ -1,17 +1,24 @@
 [Unit]
-Description=Run Grow Team activity webhook retries and agent reconcile in one process
-Requisite=grow-team.service
+Description=Run Grow Team agent reconcile and activity webhook retries in one process
+Wants=grow-team.service
 After=grow-team.service
-ConditionPathExists=/run/grow-team-docker/docker.sock
+OnFailure=grow-team-failure-alert@%n.service
+# A loop that dies at once, again and again, must end up failed so that
+# OnFailure runs. A loop that restarts once an hour on its lifetime must not.
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
 Slice=grow-team.slice
 Nice=10
 UMask=0077
-ExecStartPre=/opt/grow-team/deploy/agent-loop-stop.sh
+# Docker may not be up yet; agent-loop.sh waits for its socket. These two
+# only stop a loop that outlived its client, so their failure is not the
+# unit's.
+ExecStartPre=-/opt/grow-team/deploy/agent-loop-stop.sh
 ExecStart=/opt/grow-team/deploy/agent-loop.sh
-ExecStopPost=/opt/grow-team/deploy/agent-loop-stop.sh
+ExecStopPost=-/opt/grow-team/deploy/agent-loop-stop.sh
 Restart=always
 RestartSec=15
 SuccessExitStatus=75
