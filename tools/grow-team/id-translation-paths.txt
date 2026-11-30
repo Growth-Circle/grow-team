@@ -55,3 +55,13 @@ web/src/notification_check*.ts
 web/templates/settings/notification_check*.hbs
 zerver/views/notification_check.py
 web/src/stale_unread.ts
+web/src/agent_*.ts
+web/src/agents_ui.ts
+web/src/settings_agents*.ts
+web/src/stream_agent_settings.ts
+web/templates/agent/*.hbs
+web/templates/compose_banner/agent_*.hbs
+web/templates/settings/agent_settings.hbs
+web/templates/todo_modal_task.hbs
+zerver/actions/agent_*.py
+zerver/lib/agent_results.py
