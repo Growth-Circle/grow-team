@@ -21,7 +21,7 @@ from django.utils.translation import gettext as _
 from pydantic import ValidationError
 
 from zerver.lib.exceptions import AccessDeniedError, JsonableError, ResourceNotFoundError
-from zerver.lib.mcp_access import audit
+from zerver.lib.mcp_access import audit, valid_grant
 from zerver.lib.mcp_policy import evaluate_grant
 from zerver.lib.mcp_preview import build_preview
 from zerver.lib.mcp_tools import TOOLS, execute_tool
@@ -212,9 +212,7 @@ def decide(
                 detail=detail,
             )
         elif (
-            grant.revoked_at is not None
-            or grant.expires_at <= now()
-            or not grant.user.is_active
+            not valid_grant(grant, request)
             or call.tool_name not in TOOLS
             or evaluate_grant(grant, call.tool_name) == "deny"
         ):

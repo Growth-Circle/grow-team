@@ -17,7 +17,9 @@ from django.test import Client
 from django.utils.timezone import now
 from typing_extensions import override
 
+from zerver.actions.create_user import do_reactivate_user
 from zerver.actions.user_settings import do_change_password, do_regenerate_api_key
+from zerver.actions.users import do_change_user_role, do_deactivate_user
 from zerver.lib.mcp_access import audit
 from zerver.lib.mcp_pending import argument_digest
 from zerver.lib.mcp_policy import ASK_FIRST, AUTO, OFF, set_policies
@@ -32,6 +34,7 @@ from zerver.models import (
     MCPPendingCall,
     Message,
     UserMessage,
+    UserProfile,
 )
 from zerver.models.needs import NeedResolution, NeedSnooze
 from zerver.models.streams import get_stream
@@ -467,7 +470,6 @@ class MCPAccessTests(ZulipTestCase):
         response = self.exchange(client, code)
         self.assertEqual(response.status_code, 200)
         tokens = response.json()
-        self.assertEqual(self.exchange(client, code).status_code, 400)
         self.assertEqual(
             self.rpc(
                 tokens["access_token"],
@@ -491,6 +493,35 @@ class MCPAccessTests(ZulipTestCase):
         self.assertNotEqual(rotated.json()["refresh_token"], tokens["refresh_token"])
         self.assertEqual(self.client_post("/mcp/token", refresh).status_code, 400)
         self.assertEqual(self.rpc(rotated.json()["access_token"], "tools/list").status_code, 401)
+
+    def test_replaying_an_authorization_code_revokes_the_grant(self) -> None:
+        # AC-MCPA-003
+        client, code = self.authorize()
+        tokens = self.exchange(client, code).json()
+        self.assertEqual(self.rpc(tokens["access_token"], "tools/list").status_code, 200)
+        self.assertEqual(self.exchange(client, code).status_code, 400)
+        self.assertEqual(self.rpc(tokens["access_token"], "tools/list").status_code, 401)
+        self.assertIsNotNone(MCPAccessGrant.objects.get(user=self.user).revoked_at)
+
+    def test_guests_cannot_use_a_connection_they_had_as_members(self) -> None:
+        # AC-MCPA-002
+        token = self.manual()
+        self.user.role = UserProfile.ROLE_GUEST
+        self.user.save(update_fields=["role"])
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+
+    def test_demotion_to_guest_ends_a_connection_for_good(self) -> None:
+        token = self.manual()
+        do_change_user_role(self.user, UserProfile.ROLE_GUEST, acting_user=None, notify=False)
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+        do_change_user_role(self.user, UserProfile.ROLE_MEMBER, acting_user=None, notify=False)
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+
+    def test_deactivation_ends_a_connection_for_good(self) -> None:
+        token = self.manual()
+        do_deactivate_user(self.user, acting_user=None)
+        do_reactivate_user(self.user, acting_user=None)
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
 
     def test_dashboard_revocation_and_default_read_scope(self) -> None:
         token = self.manual()

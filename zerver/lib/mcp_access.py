@@ -71,6 +71,7 @@ def valid_grant(grant: MCPAccessGrant, request: HttpRequest) -> bool:
         and grant.user.realm_id == grant.realm_id
         and grant.user.is_active
         and not grant.user.is_bot
+        and not grant.user.is_guest
         and not grant.realm.deactivated
     )
 
