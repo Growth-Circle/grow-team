@@ -20,7 +20,7 @@ from typing_extensions import override
 from zerver.actions.create_user import do_reactivate_user
 from zerver.actions.user_settings import do_change_password, do_regenerate_api_key
 from zerver.actions.users import do_change_user_role, do_deactivate_user
-from zerver.lib.mcp_access import audit
+from zerver.lib.mcp_access import VERSIONS, audit
 from zerver.lib.mcp_pending import argument_digest
 from zerver.lib.mcp_policy import ASK_FIRST, AUTO, OFF, set_policies
 from zerver.lib.mcp_tools import MAX_BASE64_LENGTH, TOOLS
@@ -778,6 +778,46 @@ class MCPAccessTests(ZulipTestCase):
         token = self.manual()
         MCPAccessGrant.objects.update(expires_at=now() - timedelta(seconds=1))
         self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+
+    def post_with_version_header(self, token: str, method: str, version: str) -> "TestHttpResponse":
+        return self.client_post(
+            "/mcp",
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer " + token,
+            HTTP_MCP_PROTOCOL_VERSION=version,
+        )
+
+    def test_initialize_answers_an_unknown_version_with_a_supported_one(self) -> None:
+        # AC-MCPA-004
+        token = self.manual()
+        response = self.post_with_version_header(token, "initialize", "2031-01-01")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.content)["result"]["protocolVersion"], VERSIONS[-1])
+        by_params = self.rpc(token, "initialize", {"protocolVersion": "2031-01-01"})
+        self.assertEqual(json.loads(by_params.content)["result"]["protocolVersion"], VERSIONS[-1])
+        known = self.rpc(token, "initialize", {"protocolVersion": VERSIONS[0]})
+        self.assertEqual(json.loads(known.content)["result"]["protocolVersion"], VERSIONS[0])
+
+    def test_other_requests_with_an_unknown_version_header_are_rejected_and_logged(self) -> None:
+        # AC-MCPA-005
+        token = self.manual()
+        self.assertEqual(
+            self.post_with_version_header(token, "tools/list", VERSIONS[0]).status_code, 200
+        )
+        with self.assertLogs("zerver.views.mcp_server", level="WARNING") as logs:
+            response = self.post_with_version_header(token, "tools/list", "x" * 100)
+            self.post_with_version_header(token, "tools/list", "2031\x1b[31m")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:zerver.views.mcp_server:Unsupported MCP-Protocol-Version "
+                f"'{'x' * 32}' on 'tools/list'",
+                "WARNING:zerver.views.mcp_server:Unsupported MCP-Protocol-Version "
+                "'2031\\x1b[31m' on 'tools/list'",
+            ],
+        )
 
     def test_transport_notifications_origins_and_argument_limits(self) -> None:
         token = self.manual()
