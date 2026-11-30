@@ -1,5 +1,5 @@
 [Unit]
-Description=Trim the shared Go build cache on server-gteam
+Description=Trim the shared Go build cache
 
 [Service]
 Type=oneshot

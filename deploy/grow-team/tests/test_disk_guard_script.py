@@ -39,9 +39,11 @@ class DiskGuardScriptTest(unittest.TestCase):
         self.go_cache = self.root / "go-build"
         self.state = self.root / "state"
 
-    def run_script(self, mode: str, alert_percent: int) -> subprocess.CompletedProcess[str]:
+    def run_script(
+        self, mode: str, alert_percent: int, unit: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(self.script), mode],
+            [str(self.script), mode, *([] if unit is None else [unit])],
             check=False,
             capture_output=True,
             text=True,
@@ -106,6 +108,44 @@ class DiskGuardScriptTest(unittest.TestCase):
         result = self.run_script("clean-everything", alert_percent=80)
 
         self.assertEqual(result.returncode, 2)
+
+    def test_unit_failed_messages_owners_once_per_hour_per_unit(self) -> None:
+        first = self.run_script(
+            "unit-failed", alert_percent=101, unit="grow-team-agent-loop.service"
+        )
+        again = self.run_script(
+            "unit-failed", alert_percent=101, unit="grow-team-agent-loop.service"
+        )
+        other = self.run_script("unit-failed", alert_percent=101, unit="grow-team-backup.service")
+
+        for result in (first, again, other):
+            self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls.read_text()
+        self.assertEqual(calls.count("exec\n"), 2)
+        self.assertIn("ROLE_REALM_OWNER", calls)
+        self.assertIn("NOTIFICATION_BOT", calls)
+        self.assertIn("Unit grow-team-agent-loop.service", calls)
+        self.assertIn("alert for grow-team-agent-loop.service already sent", again.stdout)
+
+    def test_unit_failed_alerts_again_after_the_hour(self) -> None:
+        self.state.mkdir()
+        (self.state / "unit-failed-grow-team-agent-loop.service.last").write_text(
+            f"{int(time.time()) - 3700}\n"
+        )
+
+        result = self.run_script(
+            "unit-failed", alert_percent=101, unit="grow-team-agent-loop.service"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().count("exec\n"), 1)
+
+    def test_unit_failed_rejects_a_missing_or_odd_unit_name(self) -> None:
+        for unit in ("", "../etc/passwd", "a b"):
+            result = self.run_script("unit-failed", alert_percent=101, unit=unit)
+
+            self.assertEqual(result.returncode, 2, unit)
+        self.assertFalse(self.calls.exists())
 
 
 class DeployServerScriptTest(unittest.TestCase):
@@ -222,6 +262,19 @@ class DiskGuardUnitsTest(unittest.TestCase):
         self.assertEqual(service["Service"]["Slice"], "grow-team.slice")
         self.assertEqual(timer["Timer"]["OnCalendar"], "hourly")
         self.assertEqual(timer["Timer"]["Unit"], "grow-team-disk-alert.service")
+
+    def test_the_failure_alert_is_a_template_that_names_the_failed_unit(self) -> None:
+        service = read_unit("grow-team-failure-alert@.service")
+
+        self.assertEqual(
+            service["Service"]["ExecStart"], "/opt/grow-team/deploy/disk-guard.sh unit-failed %i"
+        )
+        self.assertEqual(service["Service"]["Type"], "oneshot")
+        self.assertEqual(service["Service"]["Slice"], "grow-team.slice")
+
+    def test_unit_descriptions_do_not_name_a_host(self) -> None:
+        for name in ("grow-team-disk-alert.timer", "grow-team-go-cache-trim.service"):
+            self.assertNotIn("server-gteam", read_unit(name)["Unit"]["Description"])
 
     def test_the_trim_runs_daily_as_the_cache_owner(self) -> None:
         service = read_unit("grow-team-go-cache-trim.service")
