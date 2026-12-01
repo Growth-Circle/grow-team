@@ -657,7 +657,17 @@ Ganti password melalui reset email setelah masuk.
 `backup.sh` menyimpan database, uploads, pengaturan Zulip, konfigurasi host, dan checksum.
 Arsip mengandung credentials; direktori backup memakai mode `0700`.
 Backup harian tersimpan di VPS dan, setelah `grow-team-offsite-backup.timer` aktif, juga di Cloudflare R2 (lihat bawah).
-Tidak ada penghapusan backup lokal otomatis; periksa kapasitas disk secara berkala.
+
+**Retensi.** Setelah backup baru lengkap dan checksum-nya lolos, `backup.sh` menghapus set lama dan hanya menyisakan `BACKUP_KEEP` set terbaru (default 14, termasuk yang baru dibuat).
+Yang dihitung dan dihapus hanya direktori `<YYYYMMDDTHHMMSSZ>-zulip.<8 karakter>` di `/var/backups/grow-team` yang punya `SHA256SUMS`; file atau direktori lain, symlink, dan sisa backup gagal (tanpa `SHA256SUMS`) tidak disentuh.
+Bila backup gagal di tengah jalan, tidak ada yang dihapus. `BACKUP_KEEP` yang bukan angka positif memunculkan peringatan di journal dan melewati pemangkasan.
+Atur lewat `BACKUP_KEEP=<jumlah>` di `/etc/grow-team/offsite-backup.env` (atau environment unit). Sisa backup gagal dibersihkan manual.
+
+**Enkripsi `operations`.** Arsip konfigurasi host berisi `/etc/grow-team/secrets`.
+Bila `AGE_RECIPIENT` terisi (di `/etc/grow-team/offsite-backup.env`, public key yang sama dengan backup offsite), `backup.sh` mengalirkan tar lewat `age` sehingga file yang tersimpan adalah `operations.tar.gz.age` dan salinan plaintext tidak pernah ditulis ke disk.
+`zulip.tar.gz` dari `manage.py backup` tetap memuat `/etc/zulip/zulip-secrets.conf` sebagai plaintext, jadi direktori backup harus tetap hanya bisa dibaca root; salinan terenkripsi adalah salinan offsite (age).
+Tanpa `AGE_RECIPIENT`, backup tetap berhasil tetapi `operations.tar.gz` berupa plaintext dan journal memuat `backup: warning: AGE_RECIPIENT is not set`. Paket `age` harus terpasang bila recipient diisi.
+Buka dengan private key dari laptop: `age -d -i grow-team-backup.agekey operations.tar.gz.age | tar -tz` (daftar isi) atau `age -d -i grow-team-backup.agekey operations.tar.gz.age | tar -xz -C <direktori kosong>` (ekstrak).
 
 ```bash
 sudo /opt/grow-team/deploy/backup.sh
@@ -717,7 +727,7 @@ age -d -i grow-team-backup.agekey <nama>.tar.age | tar -x
 cd <nama> && sha256sum --check SHA256SUMS              # isi backup utuh
 ```
 
-Hasilnya direktori backup biasa (`zulip.tar.gz`, `operations.tar.gz`, `SHA256SUMS`); lanjutkan dengan prosedur pemulihan Zulip di atas.
+Hasilnya direktori backup biasa (`zulip.tar.gz`, `operations.tar.gz.age` atau `operations.tar.gz`, `SHA256SUMS`). `operations.tar.gz.age` masih terenkripsi di dalam tar offsite; buka dengan `age -d -i grow-team-backup.agekey operations.tar.gz.age | tar -xz`. Lanjutkan dengan prosedur pemulihan Zulip di atas.
 Dashboard R2 juga bisa dipakai untuk mengunduh file.
 
 Rollback: `sudo systemctl disable --now grow-team-offsite-backup.timer`, hapus kedua unit, `offsite-backup.sh`, dan `/etc/grow-team/offsite-backup.env`; cabut token R2 dari dashboard. Salinan yang sudah ada di bucket dibiarkan atau dihapus manual.
