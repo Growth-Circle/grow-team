@@ -25,7 +25,7 @@ msgstr ""
 
 #: analytics/views/stats.py zerver/decorator.py
 msgid "Not allowed for guest users"
-msgstr ""
+msgstr "Tidak diizinkan untuk pengguna tamu"
 
 #: analytics/views/stats.py
 msgid "Invalid organization"
@@ -7893,6 +7893,194 @@ msgid ""
 msgstr ""
 "Webhook aktivitas tidak bisa mengirim event {event} setelah {attempts} "
 "percobaan ({reason}). Event itu tidak terkirim."
+
+msgid "Topic not found"
+msgstr "Topik tidak ditemukan"
+
+msgid "a channel you cannot see"
+msgstr "channel yang tidak bisa kamu lihat"
+
+#, python-brace-format
+msgid "group {id}"
+msgstr "grup {id}"
+
+#, python-brace-format
+msgid "user {id}"
+msgstr "pengguna {id}"
+
+#, python-brace-format
+msgid "People: {items}"
+msgstr "Orang: {items}"
+
+msgid "none"
+msgstr "tidak ada"
+
+#, python-brace-format
+msgid "Channels: {items}"
+msgstr "Channel: {items}"
+
+msgid "private"
+msgstr "privat"
+
+msgid "public"
+msgstr "publik"
+
+#, python-brace-format
+msgid "Groups: {items}"
+msgstr "Grup: {items}"
+
+#, python-brace-format
+msgid "Search \"{query}\" — {sections}"
+msgstr "Cari \"{query}\" — {sections}"
+
+msgid "A channel with this name already exists."
+msgstr "Channel dengan nama ini sudah ada."
+
+#, python-brace-format
+msgid "Created {kind} channel #{name} with {count} subscriber(s)."
+msgstr "Channel {kind} #{name} dibuat dengan {count} anggota."
+
+#, python-brace-format
+msgid ""
+"Subscribed {count} of {total} people to #{name} ({already} already there)."
+msgstr ""
+"{count} dari {total} orang ditambahkan ke #{name} ({already} sudah ada)."
+
+#, python-brace-format
+msgid "Unsubscribed {count} of {total} people from #{name}."
+msgstr "{count} dari {total} orang dikeluarkan dari #{name}."
+
+#, python-brace-format
+msgid "Created group {name} with {count} member(s)."
+msgstr "Grup {name} dibuat dengan {count} anggota."
+
+#, python-brace-format
+msgid "Added {count} member(s) to group {name}."
+msgstr "{count} anggota ditambahkan ke grup {name}."
+
+#, python-brace-format
+msgid "Removed {count} member(s) from group {name}."
+msgstr "{count} anggota dikeluarkan dari grup {name}."
+
+#, python-brace-format
+msgid "Posted a message in #{channel} > {topic}."
+msgstr "Pesan diposting di #{channel} > {topic}."
+
+#, python-brace-format
+msgid "{mentions} — you are invited to this topic by {inviter}."
+msgstr "{mentions} — kamu diundang ke topik ini oleh {inviter}."
+
+#, python-brace-format
+msgid ""
+"Subscribed {new} to #{channel} and mentioned {count} person(s) in the topic."
+msgstr ""
+"{new} ditambahkan ke #{channel} dan {count} orang di-mention di topik."
+
+msgid "no one new"
+msgstr "tidak ada yang baru"
+
+msgid "resolved"
+msgstr "selesai"
+
+msgid "reopened"
+msgstr "belum selesai"
+
+#, python-brace-format
+msgid "Marked the topic {topic} in #{channel} as {verb}."
+msgstr "Topik {topic} di #{channel} ditandai {verb}."
+
+#, python-brace-format
+msgid "Moved the topic {old} in #{channel} to #{new_channel} > {new}."
+msgstr "Topik {old} di #{channel} dipindahkan ke #{new_channel} > {new}."
+
+#, python-brace-format
+msgid "Renamed the topic {old} in #{channel} to {new}."
+msgstr "Topik {old} di #{channel} diganti namanya menjadi {new}."
+
+#, python-brace-format
+msgid "Search for \"{query}\"."
+msgstr "Cari \"{query}\"."
+
+#, python-brace-format
+msgid "Create {kind} channel {name}. Subscribers: {people}."
+msgstr "Buat channel {kind} {name}. Anggota: {people}."
+
+#, python-brace-format
+msgid "Subscribe {people} to {channel}."
+msgstr "Tambahkan {people} ke {channel}."
+
+#, python-brace-format
+msgid "Unsubscribe {people} from {channel}."
+msgstr "Keluarkan {people} dari {channel}."
+
+#, python-brace-format
+msgid "Create group {name}. Members: {people}."
+msgstr "Buat grup {name}. Anggota: {people}."
+
+#, python-brace-format
+msgid "Add {people} to group {group}."
+msgstr "Tambahkan {people} ke grup {group}."
+
+#, python-brace-format
+msgid "Remove {people} from group {group}."
+msgstr "Keluarkan {people} dari grup {group}."
+
+#, python-brace-format
+msgid "Post in {channel} > {topic}: \"{preview}\""
+msgstr "Posting di {channel} > {topic}: \"{preview}\""
+
+#, python-brace-format
+msgid "Invite {people} to {channel} > {topic}."
+msgstr "Undang {people} ke {channel} > {topic}."
+
+msgid "Resolve"
+msgstr "Selesaikan"
+
+msgid "Reopen"
+msgstr "Buka kembali"
+
+#, python-brace-format
+msgid "{verb} the topic {channel} > {topic}."
+msgstr "{verb} topik {channel} > {topic}."
+
+#, python-brace-format
+msgid "Move the topic {channel} > {topic} to {new_channel} > {new_topic}."
+msgstr "Pindahkan topik {channel} > {topic} ke {new_channel} > {new_topic}."
+
+#, python-brace-format
+msgid "Move the topic {channel} > {topic} to {new_topic}."
+msgstr "Ganti nama topik {channel} > {topic} menjadi {new_topic}."
+
+#, python-brace-format
+msgid "- {summary} Failed: {error}"
+msgstr "- {summary} Gagal: {error}"
+
+#, python-brace-format
+msgid ""
+"- {summary} This step may have finished. Check the channel before you try "
+"again."
+msgstr ""
+"- {summary} Langkah ini mungkin sudah selesai. Cek channel sebelum mencoba "
+"lagi."
+
+msgid "Steps taken:"
+msgstr "Langkah yang dikerjakan:"
+
+msgid "Done. The diff is ready for review."
+msgstr "Selesai. Diff siap ditinjau."
+
+msgid "Done. The draft pull request is ready for review."
+msgstr "Selesai. Draf pull request siap ditinjau."
+
+msgid "This result was sent here because the conversation changed."
+msgstr "Hasil ini dikirim ke sini karena percakapan berubah."
+
+msgid ""
+"Test task: reply with one short sentence that confirms you can read this "
+"message."
+msgstr ""
+"Tugas uji: balas dengan satu kalimat singkat yang menegaskan kamu bisa "
+"membaca pesan ini."
 
 #~ msgid "Avatar"
 #~ msgstr "Avatar"
