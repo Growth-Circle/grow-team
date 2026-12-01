@@ -340,6 +340,20 @@ class RetryTest(ActivityWebhookTestCase):
         self.assertEqual(self.failure_notices(), [])
 
     @responses.activate
+    def test_a_run_makes_at_most_limit_tries(self) -> None:
+        responses.add(responses.POST, WEBHOOK_URL, status=503)
+
+        with time_machine.travel(START, tick=False) as traveler:
+            for number in range(7):
+                self.queue(f"m{number}")
+            tries_before = len(responses.calls)
+            traveler.move_to(START + timedelta(hours=1))
+
+            self.assertEqual(send_due_deliveries(limit=5), 5)
+            self.assertEqual(len(responses.calls) - tries_before, 5)
+            self.assertEqual(send_due_deliveries(limit=5), 2)
+
+    @responses.activate
     def test_a_timeout_is_a_failure_and_the_request_has_a_10_second_timeout(self) -> None:
         responses.add(responses.POST, WEBHOOK_URL, body=requests.exceptions.ReadTimeout("slow"))
 

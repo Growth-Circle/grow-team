@@ -1,0 +1,12 @@
+[Unit]
+Description=DM Grow Team owners that %i failed
+After=grow-team.service
+
+[Service]
+Type=oneshot
+Slice=grow-team.slice
+Nice=15
+CPUWeight=10
+IOSchedulingClass=idle
+ExecStart=/opt/grow-team/deploy/disk-guard.sh unit-failed %i
+TimeoutStartSec=120

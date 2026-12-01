@@ -1,5 +1,5 @@
 [Unit]
-Description=Check the server-gteam disk every hour
+Description=Check the disk every hour
 
 [Timer]
 OnBootSec=10min
