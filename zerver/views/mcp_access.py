@@ -279,11 +279,16 @@ def token(request: HttpRequest) -> HttpResponse:
                 .get(id=code.grant_id)
             )
             code.refresh_from_db()
+            if not valid_grant(grant, request) or grant.client_id != client_id:
+                return oauth_json({"error": "invalid_grant"}, 400)
+            if code.consumed_at is not None:
+                # Whoever redeemed the code first holds tokens from it, and
+                # we cannot tell which of the two parties that was.
+                grant.revoked_at = now()
+                grant.save(update_fields=["revoked_at"])
+                return oauth_json({"error": "invalid_grant"}, 400)
             if (
-                not valid_grant(grant, request)
-                or grant.client_id != client_id
-                or code.consumed_at is not None
-                or code.expires_at <= now()
+                code.expires_at <= now()
                 or code.redirect_uri != data.get("redirect_uri")
                 or not pkce_matches(data.get("code_verifier", ""), code.challenge)
             ):

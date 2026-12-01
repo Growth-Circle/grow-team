@@ -1,6 +1,7 @@
 """Stateless Streamable HTTP endpoint for external workspace agents."""
 
 import json
+import logging
 import math
 from urllib.parse import urlsplit
 
@@ -32,6 +33,8 @@ from zerver.lib.request import RequestNotes
 from zerver.models.clients import get_client
 from zerver.models.mcp_access import MCPAccessGrant, MCPAccessToken
 from zerver.views.mcp_access import oauth_json
+
+logger = logging.getLogger(__name__)
 
 # Room for the largest base64 file of upload_file, below Django's own limit.
 MAX_BODY_BYTES = 21_100_000
@@ -99,9 +102,6 @@ def mcp(request: HttpRequest) -> HttpResponse:
         response = oauth_json({"error": "method_not_allowed"}, 405)
         response["Allow"] = "POST, OPTIONS"
         return response
-    version = request.headers.get("MCP-Protocol-Version")
-    if version is not None and version not in VERSIONS:
-        return rpc_error(None, -32600, "Unsupported protocol version.", 400)
     if len(request.body) > MAX_BODY_BYTES:
         return rpc_error(
             None,
@@ -128,6 +128,12 @@ def mcp(request: HttpRequest) -> HttpResponse:
     if not isinstance(params, dict):
         return rpc_error(request_id, -32602, "Invalid parameters.")
     method = data["method"]
+    # initialize negotiates in its params, and a client that has not yet agreed
+    # on a version may send any header, so only later requests are held to it.
+    version = request.headers.get("MCP-Protocol-Version")
+    if method != "initialize" and version is not None and version not in VERSIONS:
+        logger.warning("Unsupported MCP-Protocol-Version %r on %r", version[:32], method[:64])
+        return rpc_error(None, -32600, "Unsupported protocol version.", 400)
     # Per-tool policies bind a managed grant once the workspace turns them on.
     # A legacy grant, and every grant while they are off, keeps the access its
     # scopes give it.

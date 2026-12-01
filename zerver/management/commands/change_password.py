@@ -7,6 +7,7 @@ from django.core.exceptions import ValidationError
 from django.core.management.base import CommandError
 from typing_extensions import override
 
+from zerver.actions.user_settings import do_change_password
 from zerver.lib.management import ZulipBaseCommand
 
 
@@ -66,7 +67,6 @@ class Command(ZulipBaseCommand):
         if count == MAX_TRIES:
             raise CommandError(f"Aborting password change for user '{u}' after {count} attempts")
 
-        u.set_password(p1)
-        u.save()
+        do_change_password(u, p1)
 
         return f"Password changed successfully for user '{u}'"

@@ -17,7 +17,7 @@ from zerver.lib.mcp_pending import (
 from zerver.lib.mcp_policy import OFF, set_policies
 from zerver.lib.tasks import get_or_create_default_board, realm_task_id_prefix
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.models import MCPAccessAudit, MCPAccessGrant, MCPPendingCall, Message
+from zerver.models import MCPAccessAudit, MCPAccessGrant, MCPPendingCall, Message, UserProfile
 from zerver.models.streams import get_stream
 
 if TYPE_CHECKING:
@@ -206,6 +206,13 @@ class MCPApprovalTest(ZulipTestCase):
     def test_a_revoked_grant_does_not_run(self) -> None:
         call = self.ask()
         MCPAccessGrant.objects.filter(id=self.grant.id).update(revoked_at=now())
+        self.assertEqual(self.decide(call).status_code, 409)
+        self.assertEqual(self.sent_count("Shipping tonight."), 0)
+
+    def test_a_call_whose_owner_became_a_guest_does_not_run(self) -> None:
+        call = self.ask()
+        self.owner.role = UserProfile.ROLE_GUEST
+        self.owner.save(update_fields=["role"])
         self.assertEqual(self.decide(call).status_code, 409)
         self.assertEqual(self.sent_count("Shipping tonight."), 0)
 

@@ -30,6 +30,7 @@ from zerver.lib.cache import bot_dict_fields, flush_user_profile
 from zerver.lib.create_user import create_user_profile
 from zerver.lib.event_types import BotServicesOutgoing
 from zerver.lib.invites import revoke_invites_generated_by_user
+from zerver.lib.mcp_access import revoke_user_grants
 from zerver.lib.remote_server import maybe_enqueue_audit_log_upload
 from zerver.lib.send_email import FromAddress, clear_scheduled_emails, send_email
 from zerver.lib.sessions import delete_user_sessions
@@ -502,6 +503,7 @@ def do_deactivate_user(
             )
     with transaction.atomic(savepoint=False):
         change_user_is_active(user_profile, False)
+        revoke_user_grants(user_profile)
 
         clear_scheduled_emails([user_profile.id])
         if deactivate_user_actions is not None:
@@ -629,6 +631,8 @@ def do_change_user_role(
 
     user_profile.role = value
     user_profile.save(update_fields=["role"])
+    if value == UserProfile.ROLE_GUEST:
+        revoke_user_grants(user_profile)
     RealmAuditLog.objects.create(
         realm=user_profile.realm,
         modified_user=user_profile,

@@ -71,7 +71,17 @@ def valid_grant(grant: MCPAccessGrant, request: HttpRequest) -> bool:
         and grant.user.realm_id == grant.realm_id
         and grant.user.is_active
         and not grant.user.is_bot
+        and not grant.user.is_guest
         and not grant.realm.deactivated
+    )
+
+
+def revoke_user_grants(user_profile: UserProfile) -> None:
+    """Connections hold no password or API key, so changing either has to cut
+    them off explicitly; the member approves them again if they still want
+    them."""
+    MCPAccessGrant.objects.filter(user=user_profile, revoked_at__isnull=True).update(
+        revoked_at=now()
     )
 
 

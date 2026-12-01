@@ -4,23 +4,28 @@ import json
 import os
 import struct
 import zlib
+from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+from django.core.management import call_command
 from django.db import connection
 from django.http import HttpResponse
 from django.test import Client
 from django.utils.timezone import now
 from typing_extensions import override
 
-from zerver.lib.mcp_access import audit
+from zerver.actions.create_user import do_reactivate_user
+from zerver.actions.user_settings import do_change_password, do_regenerate_api_key
+from zerver.actions.users import do_change_user_role, do_deactivate_user
+from zerver.lib.mcp_access import VERSIONS, audit
 from zerver.lib.mcp_pending import argument_digest
 from zerver.lib.mcp_policy import ASK_FIRST, AUTO, OFF, set_policies
 from zerver.lib.mcp_tools import MAX_BASE64_LENGTH, TOOLS
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.lib.test_helpers import ratelimit_rule, read_test_image_file
+from zerver.lib.test_helpers import ratelimit_rule, read_test_image_file, stdout_suppressed
 from zerver.models import (
     AgentRealmSettings,
     MCPAccessAudit,
@@ -29,6 +34,7 @@ from zerver.models import (
     MCPPendingCall,
     Message,
     UserMessage,
+    UserProfile,
 )
 from zerver.models.needs import NeedResolution, NeedSnooze
 from zerver.models.streams import get_stream
@@ -526,7 +532,6 @@ class MCPAccessTests(ZulipTestCase):
         response = self.exchange(client, code)
         self.assertEqual(response.status_code, 200)
         tokens = response.json()
-        self.assertEqual(self.exchange(client, code).status_code, 400)
         self.assertEqual(
             self.rpc(
                 tokens["access_token"],
@@ -550,6 +555,35 @@ class MCPAccessTests(ZulipTestCase):
         self.assertNotEqual(rotated.json()["refresh_token"], tokens["refresh_token"])
         self.assertEqual(self.client_post("/mcp/token", refresh).status_code, 400)
         self.assertEqual(self.rpc(rotated.json()["access_token"], "tools/list").status_code, 401)
+
+    def test_replaying_an_authorization_code_revokes_the_grant(self) -> None:
+        # AC-MCPA-003
+        client, code = self.authorize()
+        tokens = self.exchange(client, code).json()
+        self.assertEqual(self.rpc(tokens["access_token"], "tools/list").status_code, 200)
+        self.assertEqual(self.exchange(client, code).status_code, 400)
+        self.assertEqual(self.rpc(tokens["access_token"], "tools/list").status_code, 401)
+        self.assertIsNotNone(MCPAccessGrant.objects.get(user=self.user).revoked_at)
+
+    def test_guests_cannot_use_a_connection_they_had_as_members(self) -> None:
+        # AC-MCPA-002
+        token = self.manual()
+        self.user.role = UserProfile.ROLE_GUEST
+        self.user.save(update_fields=["role"])
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+
+    def test_demotion_to_guest_ends_a_connection_for_good(self) -> None:
+        token = self.manual()
+        do_change_user_role(self.user, UserProfile.ROLE_GUEST, acting_user=None, notify=False)
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+        do_change_user_role(self.user, UserProfile.ROLE_MEMBER, acting_user=None, notify=False)
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+
+    def test_deactivation_ends_a_connection_for_good(self) -> None:
+        token = self.manual()
+        do_deactivate_user(self.user, acting_user=None)
+        do_reactivate_user(self.user, acting_user=None)
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
 
     def test_dashboard_revocation_and_default_read_scope(self) -> None:
         token = self.manual()
@@ -738,6 +772,35 @@ class MCPAccessTests(ZulipTestCase):
         grant = MCPAccessGrant.objects.get(user=self.user)
         self.assertIsNone(grant.last_used_at)
 
+    def assert_change_revokes_only_own_connections(self, change: Callable[[], object]) -> None:
+        token = self.manual()
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 200)
+        self.login_user(self.example_user("cordelia"))
+        other_token = self.manual()
+        change()
+        self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+        self.assertEqual(self.rpc(other_token, "tools/list").status_code, 200)
+
+    def test_changing_password_revokes_the_users_connections(self) -> None:
+        # AC-MCPA-001
+        self.assert_change_revokes_only_own_connections(
+            lambda: do_change_password(self.user, "new-password")
+        )
+
+    def test_the_change_password_command_revokes_the_users_connections(self) -> None:
+        def change() -> None:
+            with mock.patch("getpass.getpass", return_value="Str0ng-new-passphrase!"):
+                call_command("change_password", self.user.delivery_email, "--realm", "zulip")
+
+        with stdout_suppressed():
+            self.assert_change_revokes_only_own_connections(change)
+
+    def test_regenerating_the_api_key_revokes_the_users_connections(self) -> None:
+        # AC-MCPA-001
+        self.assert_change_revokes_only_own_connections(
+            lambda: do_regenerate_api_key(self.user, self.user)
+        )
+
     def test_connection_management_is_personal(self) -> None:
         self.manual()
         grant_id = self.client_get("/json/mcp/access").json()["connections"][0]["id"]
@@ -777,6 +840,46 @@ class MCPAccessTests(ZulipTestCase):
         token = self.manual()
         MCPAccessGrant.objects.update(expires_at=now() - timedelta(seconds=1))
         self.assertEqual(self.rpc(token, "tools/list").status_code, 401)
+
+    def post_with_version_header(self, token: str, method: str, version: str) -> "TestHttpResponse":
+        return self.client_post(
+            "/mcp",
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer " + token,
+            HTTP_MCP_PROTOCOL_VERSION=version,
+        )
+
+    def test_initialize_answers_an_unknown_version_with_a_supported_one(self) -> None:
+        # AC-MCPA-004
+        token = self.manual()
+        response = self.post_with_version_header(token, "initialize", "2031-01-01")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.content)["result"]["protocolVersion"], VERSIONS[-1])
+        by_params = self.rpc(token, "initialize", {"protocolVersion": "2031-01-01"})
+        self.assertEqual(json.loads(by_params.content)["result"]["protocolVersion"], VERSIONS[-1])
+        known = self.rpc(token, "initialize", {"protocolVersion": VERSIONS[0]})
+        self.assertEqual(json.loads(known.content)["result"]["protocolVersion"], VERSIONS[0])
+
+    def test_other_requests_with_an_unknown_version_header_are_rejected_and_logged(self) -> None:
+        # AC-MCPA-005
+        token = self.manual()
+        self.assertEqual(
+            self.post_with_version_header(token, "tools/list", VERSIONS[0]).status_code, 200
+        )
+        with self.assertLogs("zerver.views.mcp_server", level="WARNING") as logs:
+            response = self.post_with_version_header(token, "tools/list", "x" * 100)
+            self.post_with_version_header(token, "tools/list", "2031\x1b[31m")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            logs.output,
+            [
+                "WARNING:zerver.views.mcp_server:Unsupported MCP-Protocol-Version "
+                f"'{'x' * 32}' on 'tools/list'",
+                "WARNING:zerver.views.mcp_server:Unsupported MCP-Protocol-Version "
+                "'2031\\x1b[31m' on 'tools/list'",
+            ],
+        )
 
     def test_transport_notifications_origins_and_argument_limits(self) -> None:
         token = self.manual()
