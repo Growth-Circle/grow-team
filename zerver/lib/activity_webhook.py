@@ -12,13 +12,15 @@ The feature is off while SANJI_ACTIVITY_WEBHOOK_USER_ID or
 SANJI_ACTIVITY_WEBHOOK_URL is empty. The Authorization header is read from
 the file named by SANJI_ACTIVITY_WEBHOOK_AUTH_FILE each time it is sent and is
 never logged or stored: what is kept about a failure is a status code or the
-name of the exception class, nothing else.
+name of the exception class, nothing else. The log line of a failure also
+carries the start of the answer, so that the reason for a refusal can be read.
 
 Queuing is on the path that sends messages and saves cards, so it must never
 fail them: the entry points log an error and carry on.
 """
 
 import logging
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -63,6 +65,10 @@ RUN_LIMIT = 100
 
 # The assistant on the other side reads the time of the team, not UTC.
 PAYLOAD_TIMEZONE = ZoneInfo("Asia/Jakarta")
+
+# How much of a refusal is written to the log.
+RESPONSE_BODY_LOG_LIMIT = 300
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f  ]+")
 
 
 class AuthFileUnreadableError(Exception):
@@ -183,32 +189,46 @@ def claim_delivery(delivery_id: int | None = None) -> ActivityWebhookDelivery | 
     return delivery
 
 
-def post_payload(payload: dict[str, Any]) -> int:
-    """Returns the status code. Raises on a request that never got one."""
+def loggable_response_body(body: str, auth_header: str | None) -> str:
+    """The start of an answer, on one line. A receiver may echo the request
+    back, so the Authorization value is blanked out first."""
+    if auth_header:
+        body = body.replace(auth_header, "[redacted]")
+    return CONTROL_CHARACTERS.sub(" ", body).strip()[:RESPONSE_BODY_LOG_LIMIT]
+
+
+def post_delivery(delivery: ActivityWebhookDelivery) -> tuple[int, str]:
+    """Returns the status code and the loggable start of the answer. Raises on
+    a request that never got a status code.
+
+    The id of the row is the id of the delivery, and it is the same on every
+    try, so the receiver can drop a try that it has already taken."""
     url = settings.SANJI_ACTIVITY_WEBHOOK_URL
     assert url is not None
-    headers = {}
+    delivery_id = str(delivery.id)
+    headers = {"X-Sanji-Delivery-Id": delivery_id}
     auth_header = read_auth_header()
     if auth_header is not None:
         headers["Authorization"] = auth_header
     with OutgoingSession(role="activity_webhook", timeout=REQUEST_TIMEOUT_SECONDS) as session:
         response = session.post(
             url,
-            json=payload,
+            json={**delivery.payload, "delivery_id": delivery_id},
             headers=headers,
             timeout=REQUEST_TIMEOUT_SECONDS,
             # A redirect could carry the request to a host nobody chose.
             allow_redirects=False,
         )
-    return response.status_code
+    return response.status_code, loggable_response_body(response.text, auth_header)
 
 
 def attempt_delivery(delivery: ActivityWebhookDelivery) -> None:
     """Make the try that `claim_delivery` reserved, and record how it went."""
     status_code: int | None = None
+    response_body = ""
     error: str | None
     try:
-        status_code = post_payload(delivery.payload)
+        status_code, response_body = post_delivery(delivery)
     except AuthFileUnreadableError:
         error = "The authorization file could not be read."
     except Exception as exception:
@@ -231,12 +251,13 @@ def attempt_delivery(delivery: ActivityWebhookDelivery) -> None:
         else:
             delivery.next_attempt_at = now + RETRY_DELAYS[delivery.attempts - 1]
         logger.warning(
-            "Activity webhook delivery %s (%s) failed on try %s of %s: %s",
+            "Activity webhook delivery %s (%s) failed on try %s of %s: %s%s",
             delivery.id,
             delivery.event,
             delivery.attempts,
             MAX_ATTEMPTS,
             error,
+            f" - {response_body}" if response_body else "",
         )
     delivery.save(
         update_fields=[
