@@ -1,0 +1,11 @@
+{
+    "backend": {
+        "{user} asked for your review of {card}.": "{user} meminta review kamu untuk {card}.",
+        "{user} approved {card}. It is done.": "{user} menyetujui {card}. Kartu selesai.",
+        "{user} asked for changes on {card}. It is back in progress.": "{user} meminta revisi pada {card}. Kartu kembali dikerjakan.",
+        "This board has no column to move the card to.": "Papan ini tidak punya kolom tujuan untuk kartu.",
+        "This card has no reviewer.": "Kartu ini belum punya reviewer.",
+        "Only the reviewer or an administrator can review this card.": "Hanya reviewer atau administrator yang bisa me-review kartu ini.",
+        "This card is not awaiting review.": "Kartu ini tidak sedang menunggu review."
+    }
+}

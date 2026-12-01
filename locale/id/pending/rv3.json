@@ -1,0 +1,10 @@
+{
+    "frontend": {
+        "Review": "Review",
+        "Request changes": "Minta revisi",
+        "Note for the assignee (optional)": "Catatan untuk penanggung jawab (opsional)",
+        "This card is waiting for your decision.": "Kartu ini menunggu keputusanmu.",
+        "You can decide this card as an administrator.": "Kamu bisa memutuskan kartu ini sebagai administrator.",
+        "Could not save the review. Try again.": "Review tidak bisa disimpan. Coba lagi."
+    }
+}

@@ -14,6 +14,7 @@ from zerver.actions.tasks import (
     do_move_task,
     do_rename_task_board,
     do_resolve_task_notifications,
+    do_review_task,
     do_update_task,
 )
 from zerver.lib.exceptions import JsonableError
@@ -251,11 +252,16 @@ def update_task(
             user_profile, reviewer_id, allow_bots=True, for_admin=False
         )
 
+    column = None if column_id is None else access_column(task.board, column_id)
     if changes:
-        do_update_task(user_profile=user_profile, task=task, changes=changes)
-
-    if column_id is not None:
-        column = access_column(task.board, column_id)
+        do_update_task(
+            user_profile=user_profile,
+            task=task,
+            changes=changes,
+            column=column,
+            position=position,
+        )
+    elif column is not None:
         do_move_task(user_profile=user_profile, task=task, column=column, position=position)
     elif position is not None:
         do_move_task(user_profile=user_profile, task=task, column=task.column, position=position)
@@ -313,6 +319,20 @@ def add_task_note(
             "ignored_mentions": added.ignored_mention_user_ids,
         },
     )
+
+
+@typed_endpoint
+def review_task(
+    request: HttpRequest,
+    user_profile: UserProfile,
+    *,
+    decision: Literal["approve", "request_changes"],
+    note: TaskNoteContent | None = None,
+    task_id: PathOnly[int],
+) -> HttpResponse:
+    task = access_task_by_id(user_profile, task_id)
+    do_review_task(user_profile=user_profile, task=task, approved=decision == "approve", note=note)
+    return json_success(request)
 
 
 def resolve_task_notifications(

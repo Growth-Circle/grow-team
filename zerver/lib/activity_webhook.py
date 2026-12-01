@@ -482,6 +482,9 @@ def queue_card_activity(notification: TaskNotification, *, card_url: str, card_l
             target_id is None
             or notification.user_id != target_id
             or notification.actor_id == target_id
+            # The webhook has no event for a review request yet, and one
+            # would be delivered as task_assigned.
+            or notification.kind == TaskNotification.REVIEW
         ):
             return
         transaction.on_commit(lambda: queue_card_delivery(notification, card_url, card_label))

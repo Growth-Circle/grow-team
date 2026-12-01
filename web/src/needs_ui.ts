@@ -70,6 +70,7 @@ function tag_text(kind: NeedKind): string {
         decision: $t({defaultMessage: "Decision"}),
         card_mention: $t({defaultMessage: "Card note"}),
         card_assigned: $t({defaultMessage: "Assigned to you"}),
+        card_review: $t({defaultMessage: "Needs approval"}),
         reply: $t({defaultMessage: "Replies"}),
     };
     return labels[kind];
@@ -99,7 +100,10 @@ function empty_tab_text(tab: NeedTab): string {
                 "New messages in topics you follow collect here, after you have written.",
         }),
         assigned: $t({defaultMessage: "Cards that are made yours collect here."}),
-        approval: $t({defaultMessage: "Approvals that an agent asks from you collect here."}),
+        approval: $t({
+            defaultMessage:
+                "Approvals that an agent asks from you, and cards that wait on your review, collect here.",
+        }),
         decision: $t({defaultMessage: "Decisions that an agent asks from you collect here."}),
     };
     return texts[tab];
@@ -256,14 +260,18 @@ function card_actions(item: NeedItem): CardAction[] {
         actions.push({label: $t({defaultMessage: "Snooze"}), is_snooze: true});
     }
     if (needs_data.is_card_kind(item.kind)) {
-        actions.push({
-            label:
-                item.kind === "card_mention"
-                    ? $t({defaultMessage: "Mark done"})
-                    : $t({defaultMessage: "Mark as seen"}),
-            variant: "secondary",
-            choice: "",
-        });
+        // A review request has no button to mark it done: it stays until
+        // the person decides on the card.
+        if (item.kind !== "card_review") {
+            actions.push({
+                label:
+                    item.kind === "card_mention"
+                        ? $t({defaultMessage: "Mark done"})
+                        : $t({defaultMessage: "Mark as seen"}),
+                variant: "secondary",
+                choice: "",
+            });
+        }
         if (item.task !== null) {
             actions.push({
                 label: $t({defaultMessage: "Open card"}),

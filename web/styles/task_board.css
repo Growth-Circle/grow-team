@@ -594,6 +594,42 @@
     }
 }
 
+.task-board-review-field {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    margin: 0;
+    font-weight: normal;
+    gap: 0.25em;
+
+    span {
+        color: var(--sj-text-muted);
+        font-size: 0.75em;
+    }
+}
+
+.task-board-review-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5em;
+}
+
+/* Nested so these beat the detail section's paragraph rule. */
+.task-board-review {
+    .task-board-review-hint {
+        color: var(--sj-text-muted);
+    }
+
+    .task-board-review-error {
+        color: var(--sj-text-bahaya);
+        font-weight: 600;
+
+        &:empty {
+            display: none;
+        }
+    }
+}
+
 .task-board-detail-checklist,
 .task-board-detail-history {
     display: flex;

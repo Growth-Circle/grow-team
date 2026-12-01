@@ -33,7 +33,7 @@ import * as task_board_drag from "./task_board_drag.ts";
 import {history_text} from "./task_board_history.ts";
 import * as task_board_notes from "./task_board_notes.ts";
 import type {TaskNote} from "./task_board_notes.ts";
-import {can_edit_task, can_move_task} from "./task_board_permissions.ts";
+import {can_edit_task, can_move_task, can_review_task} from "./task_board_permissions.ts";
 import * as timerender from "./timerender.ts";
 import * as ui_report from "./ui_report.ts";
 import type {UserPillData} from "./user_pill.ts";
@@ -94,6 +94,12 @@ type StatusDraft = {
 let status_draft: StatusDraft | undefined;
 let status_error: {task_id: number; message: string} | undefined;
 let status_is_saving = false;
+
+const REVIEW_NOTE_ID = "task-board-review-note";
+const REVIEW_APPROVE_ID = "task-board-review-approve";
+const REVIEW_CHANGES_ID = "task-board-review-changes";
+let review_error: {task_id: number; message: string} | undefined;
+let review_is_sending = false;
 
 export const is_visible = task_board_data.is_visible;
 const set_visible = task_board_data.set_visible;
@@ -736,6 +742,14 @@ function render_card_detail(task_id: number): void {
     const status_focus_id = [STATUS_COLUMN_ID, STATUS_POSITION_ID, STATUS_SAVE_ID].find(
         (id) => id === focused_id,
     );
+    const review_focus_id = [REVIEW_NOTE_ID, REVIEW_APPROVE_ID, REVIEW_CHANGES_ID].find(
+        (id) => id === focused_id,
+    );
+    // The note box is drawn again with the panel, so its draft goes
+    // back in. A draft for another card does not.
+    const $review_note = $<HTMLTextAreaElement>(`#${REVIEW_NOTE_ID}`);
+    const review_draft =
+        $review_note.attr("data-task-id") === String(task_id) ? ($review_note.val() ?? "") : "";
     const composer_focus =
         document.activeElement instanceof HTMLElement &&
         $("#task-board-detail .task-board-note-composer").has(document.activeElement).length > 0
@@ -751,6 +765,7 @@ function render_card_detail(task_id: number): void {
     assignee_picker_instance = undefined;
 
     const column = task_board_data.get_column(task.column_id);
+    const can_review = can_review_task(task, column?.is_review === true);
     const history = history_by_task_id.get(task_id) ?? [];
     const status = current_status_draft(task);
 
@@ -775,6 +790,13 @@ function render_card_detail(task_id: number): void {
             checklist: task.checklist.map((item, index) => ({...item, index})),
             can_edit: can_edit_task(task),
             can_move: can_move_task(task),
+            can_review,
+            review_hint:
+                task.reviewer_id === current_user.user_id
+                    ? $t({defaultMessage: "This card is waiting for your decision."})
+                    : $t({defaultMessage: "You can decide this card as an administrator."}),
+            review_error: review_error?.task_id === task_id ? review_error.message : "",
+            review_is_sending,
             status_columns: task_board_data.get_columns().map((status_column) => ({
                 id: status_column.id,
                 name: status_column.name,
@@ -816,6 +838,7 @@ function render_card_detail(task_id: number): void {
         $("#task-board-detail .task-board-note-composer").replaceWith($kept_composer);
     }
     $(`#${LABEL_INPUT_ID}`).val(label_draft);
+    $(`#${REVIEW_NOTE_ID}`).val(review_draft);
     process_rendered_notes();
     setup_note_typeahead();
     update_note_submit_button();
@@ -840,6 +863,11 @@ function render_card_detail(task_id: number): void {
         $(`#${planning_focus_id}`).trigger("focus");
     } else if (status_focus_id !== undefined && $(`#${status_focus_id}:enabled`).length > 0) {
         $(`#${status_focus_id}`).trigger("focus");
+    } else if (review_focus_id !== undefined && $(`#${REVIEW_NOTE_ID}`).length > 0) {
+        // A button that turns off while the decision is sent hands the
+        // focus to the note box.
+        const $focused = $(`#${review_focus_id}:enabled`);
+        ($focused.length > 0 ? $focused : $(`#${REVIEW_NOTE_ID}`)).trigger("focus");
     } else if (composer_focus !== undefined) {
         // A button that just turned off, such as Add note after a post,
         // hands the focus back to the box.
@@ -1407,6 +1435,43 @@ function post_note(task_id: number): void {
     });
 }
 
+function submit_review(task_id: number, decision: "approve" | "request_changes"): void {
+    if (review_is_sending) {
+        return;
+    }
+    const note = $<HTMLTextAreaElement>(`#${REVIEW_NOTE_ID}`).val()?.trim() ?? "";
+    review_is_sending = true;
+    review_error = undefined;
+    render_card_detail(task_id);
+
+    void channel.post({
+        url: `/json/tasks/${task_id}/review`,
+        data: note === "" ? {decision} : {decision, note},
+        success() {
+            review_is_sending = false;
+            $(`#${REVIEW_NOTE_ID}`).val("");
+            if (open_task_id === task_id) {
+                render_card_detail(task_id);
+                fetch_history(task_id);
+            }
+        },
+        error(xhr) {
+            review_is_sending = false;
+            const parsed = z.object({msg: z.string()}).safeParse(xhr.responseJSON);
+            review_error = {
+                task_id,
+                message:
+                    xhr.status >= 400 && xhr.status < 500 && parsed.success
+                        ? parsed.data.msg
+                        : $t({defaultMessage: "Could not save the review. Try again."}),
+            };
+            if (open_task_id === task_id) {
+                render_card_detail(task_id);
+            }
+        },
+    });
+}
+
 function fetch_board(): void {
     void channel.get({
         url: "/json/tasks",
@@ -1958,6 +2023,20 @@ export function initialize(opts: {hide_other_views: () => void}): void {
         event.preventDefault();
         if (open_task_id !== undefined) {
             save_status(open_task_id);
+        }
+    });
+
+    $view.on("click", `#${REVIEW_APPROVE_ID}`, (event) => {
+        event.preventDefault();
+        if (open_task_id !== undefined) {
+            submit_review(open_task_id, "approve");
+        }
+    });
+
+    $view.on("click", `#${REVIEW_CHANGES_ID}`, (event) => {
+        event.preventDefault();
+        if (open_task_id !== undefined) {
+            submit_review(open_task_id, "request_changes");
         }
     });
 

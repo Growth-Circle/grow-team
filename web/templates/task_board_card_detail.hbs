@@ -30,6 +30,26 @@
     {{/if}}
 </div>
 
+{{#if can_review}}
+    <section class="task-board-detail-section task-board-review" aria-labelledby="task-board-review-heading">
+        <h3 id="task-board-review-heading">{{t "Review"}}</h3>
+        <p class="task-board-review-hint">{{review_hint}}</p>
+        <label class="task-board-review-field" for="task-board-review-note">
+            <span>{{t "Note for the assignee (optional)"}}</span>
+            <textarea id="task-board-review-note" class="task-board-note-input" rows="3" maxlength="10000" data-task-id="{{task_id}}"></textarea>
+        </label>
+        <p class="task-board-review-error" role="alert">{{review_error}}</p>
+        <div class="task-board-review-actions">
+            <button type="button" id="task-board-review-approve" class="action-button action-button-solid-brand" {{#if review_is_sending}}disabled{{/if}}>
+                <span class="action-button-label">{{t "Approve"}}</span>
+            </button>
+            <button type="button" id="task-board-review-changes" class="action-button action-button-subtle-neutral" {{#if review_is_sending}}disabled{{/if}}>
+                <span class="action-button-label">{{t "Request changes"}}</span>
+            </button>
+        </div>
+    </section>
+{{/if}}
+
 <section class="task-board-detail-section task-board-status"aria-labelledby="task-board-status-heading">
     <h3 id="task-board-status-heading">{{t "Status"}}</h3>
     {{#if can_move}}
