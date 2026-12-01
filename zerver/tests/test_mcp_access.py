@@ -20,7 +20,7 @@ from zerver.lib.mcp_pending import argument_digest
 from zerver.lib.mcp_policy import ASK_FIRST, AUTO, OFF, set_policies
 from zerver.lib.mcp_tools import MAX_BASE64_LENGTH, TOOLS
 from zerver.lib.test_classes import ZulipTestCase
-from zerver.lib.test_helpers import ratelimit_rule
+from zerver.lib.test_helpers import ratelimit_rule, read_test_image_file
 from zerver.models import (
     AgentRealmSettings,
     MCPAccessAudit,
@@ -345,6 +345,68 @@ class MCPAccessTests(ZulipTestCase):
             },
         )
         self.assertEqual(output["filename"], "chart.png")
+
+    def jpeg_with_thumbnail(self) -> bytes:
+        # An EXIF-style segment that carries a whole image of its own, with
+        # its own end marker, ahead of the main image's data.
+        thumbnail = read_test_image_file("img.jpg")
+        segment = b"\xff\xe1" + struct.pack(">H", len(thumbnail) + 2) + thumbnail
+        main = read_test_image_file("orientation.jpg")
+        return main[:2] + segment + main[2:]
+
+    def test_upload_file_accepts_images_with_trailing_bytes(self) -> None:
+        # AC-MCPT-004
+        token = self.manual(write=True)
+        motion_video = b"\x00\x00\x00\x18ftypmp42" + os.urandom(500)
+        for content_type, filename in (
+            ("image/jpeg", "img.jpg"),
+            ("image/jpeg", "cmyk.jpg"),
+            ("image/gif", "img.gif"),
+            ("image/gif", "animated_img.gif"),
+        ):
+            image = read_test_image_file(filename)
+            for content in (image, image + motion_video, image + b"\x00" * 3):
+                output = self.call(
+                    token,
+                    "upload_file",
+                    {
+                        "filename": "photo",
+                        "content_type": content_type,
+                        "content_base64": base64.b64encode(content).decode(),
+                    },
+                )
+                self.assertTrue(output["url"].startswith("/user_uploads/"), (content_type, output))
+
+    def test_upload_file_still_rejects_cut_off_jpeg_and_gif(self) -> None:
+        # AC-MCPT-004
+        from zerver.lib.mcp_tools import image_is_complete
+
+        for content_type, image in (
+            ("image/jpeg", read_test_image_file("img.jpg")),
+            ("image/jpeg", self.jpeg_with_thumbnail()),
+            ("image/gif", read_test_image_file("img.gif")),
+            ("image/gif", read_test_image_file("animated_img.gif")),
+        ):
+            self.assertTrue(image_is_complete(image, content_type))
+            # Every shorter prefix is a cut-off file, including one that
+            # ends inside an embedded thumbnail that has its own end marker.
+            for length in range(len(image)):
+                self.assertFalse(
+                    image_is_complete(image[:length], content_type), (content_type, length)
+                )
+            self.assertFalse(image_is_complete(b"\x00" + image, content_type))
+
+        token = self.manual(write=True)
+        image = self.jpeg_with_thumbnail()
+        message = self.upload_error(
+            token,
+            {
+                "filename": "photo.jpg",
+                "content_type": "image/jpeg",
+                "content_base64": base64.b64encode(image[: len(image) - 5]).decode(),
+            },
+        )
+        self.assertIn("ends early", message)
 
     def test_upload_file_does_not_decode_other_types(self) -> None:
         token = self.manual(write=True)
@@ -799,6 +861,127 @@ class MCPAccessTests(ZulipTestCase):
             token, "tools/call", {"name": "fetch", "arguments": {"id": f"task:{task_id}"}}
         )
         self.assertIn("MCP task updated", fetched.content.decode())
+
+    def test_task_notes_are_added_and_listed_like_the_web_notes(self) -> None:
+        from zerver.actions.tasks import do_create_task
+        from zerver.lib.tasks import get_or_create_default_board
+        from zerver.models import TaskHistory, TaskNote
+
+        board = get_or_create_default_board(self.user.realm)
+        card = do_create_task(
+            user_profile=self.example_user("iago"),
+            board=board,
+            column=board.columns.order_by("order")[0],
+            title="Iago card",
+        )
+        token = self.manual(write=True)
+
+        self.assertEqual(self.call(token, "list_task_notes", {"task_id": card.id})["notes"], [])
+        added = self.call(
+            token,
+            "add_task_note",
+            {"task_id": card.id, "content": "  Patrol 08:00: all quiet.  "},
+        )
+        self.assertEqual(added["note"]["content"], "Patrol 08:00: all quiet.")
+        self.assertEqual(added["ignored_mentions"], [])
+        note = TaskNote.objects.get(task=card)
+        self.assertEqual(note.author_id, self.user.id)
+        self.assertTrue(TaskHistory.objects.filter(task=card, kind=TaskHistory.NOTE_ADDED).exists())
+        card.refresh_from_db()
+        self.assertEqual(card.body, "")
+
+        listed = self.call(token, "list_task_notes", {"task_id": card.id})["notes"]
+        self.assertEqual([entry["id"] for entry in listed], [note.id])
+
+        for content in ("", "   ", "x" * (TaskNote.MAX_CONTENT_LENGTH + 1)):
+            self.assertTrue(
+                self.call(token, "add_task_note", {"task_id": card.id, "content": content})[
+                    "isError"
+                ]
+            )
+        self.assertEqual(TaskNote.objects.filter(task=card).count(), 1)
+
+    def test_task_notes_treat_a_task_the_caller_cannot_see_as_missing(self) -> None:
+        from zerver.actions.tasks import do_create_task
+        from zerver.lib.tasks import get_or_create_default_board
+        from zerver.models import TaskNote
+
+        stream = self.make_stream("secret-notes", invite_only=True)
+        iago = self.example_user("iago")
+        self.subscribe(iago, "secret-notes")
+        board = get_or_create_default_board(self.user.realm)
+        hidden = do_create_task(
+            user_profile=iago,
+            board=board,
+            column=board.columns.order_by("order")[0],
+            title="Hidden card",
+            stream_id=stream.id,
+        )
+        token = self.manual(write=True)
+
+        for name, extra in (("list_task_notes", {}), ("add_task_note", {"content": "Sneaky."})):
+            hidden_text, hidden_reason = self.error_and_reason(
+                token, name, {"task_id": hidden.id, **extra}
+            )
+            missing_text, missing_reason = self.error_and_reason(
+                token, name, {"task_id": 999999999, **extra}
+            )
+            self.assertEqual(hidden_text, missing_text)
+            self.assertEqual(hidden_text, "Task does not exist.")
+            self.assertEqual(hidden_reason, missing_reason)
+        self.assertFalse(TaskNote.objects.exists())
+
+    def test_add_task_note_is_a_write_tool_under_grants_and_policies(self) -> None:
+        from zerver.actions.tasks import do_create_task
+        from zerver.lib.tasks import get_or_create_default_board
+        from zerver.models import TaskNote
+
+        board = get_or_create_default_board(self.user.realm)
+        card = do_create_task(
+            user_profile=self.user,
+            board=board,
+            column=board.columns.order_by("order")[0],
+            title="My card",
+        )
+        arguments = {"task_id": card.id, "content": "Progress."}
+
+        read_token = self.manual()
+        tools = {
+            tool["name"]: tool["annotations"]
+            for tool in json.loads(self.rpc(read_token, "tools/list").content)["result"]["tools"]
+        }
+        self.assertIn("list_task_notes", tools)
+        self.assertNotIn("add_task_note", tools)
+        text, reason = self.error_and_reason(read_token, "add_task_note", arguments)
+        self.assertEqual(text, "This connection has read access only.")
+        self.assertEqual(reason, "read_only")
+        self.assertFalse(
+            self.call(read_token, "list_task_notes", {"task_id": card.id}).get("isError")
+        )
+
+        token = self.manual(write=True)
+        tools = {
+            tool["name"]: tool["annotations"]
+            for tool in json.loads(self.rpc(token, "tools/list").content)["result"]["tools"]
+        }
+        self.assertTrue(tools["list_task_notes"]["readOnlyHint"])
+        add_hints = tools["add_task_note"]
+        self.assertFalse(add_hints["readOnlyHint"])
+        self.assertFalse(add_hints["destructiveHint"])
+        self.assertFalse(add_hints["idempotentHint"])
+
+        self.enforce()
+        set_policies(self.latest_grant(), self.user, {"add_task_note": OFF})
+        self.assertNotIn("add_task_note", self.tool_names(token))
+        unknown = self.rpc(token, "tools/call", {"name": "add_task_note", "arguments": arguments})
+        self.assertIn("error", json.loads(unknown.content))
+        set_policies(self.latest_grant(), self.user, {"add_task_note": ASK_FIRST})
+        self.assertIn("add_task_note", self.tool_names(token))
+        self.rpc_result(token, "add_task_note", arguments)
+        self.assertFalse(TaskNote.objects.exists())
+        pending = MCPPendingCall.objects.get(tool_name="add_task_note")
+        self.assertEqual(pending.preview["target"]["type"], "task")
+        self.assertEqual(pending.preview["content"], "Progress.")
 
     def test_update_task_lets_a_member_move_but_not_edit_a_card_they_see(self) -> None:
         from zerver.actions.tasks import do_create_task
