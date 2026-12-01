@@ -308,7 +308,9 @@ Event yang dikirim untuk anggota itu, tidak pernah untuk pesan atau aksi milikny
 | `card_mention` | Di-mention di catatan card. |
 | `reply` | Pesan baru dari manusia (bukan bot) di topik yang di-follow, setelah pesan terakhir anggota itu di topik tersebut, dan bukan mention. Aturannya sama dengan tab **Balasan**. |
 
-Body mengikuti `sanji-webhook-spec.md` §3 dengan satu tambahan, `wildcard` (boolean).
+Body mengikuti `sanji-webhook-spec.md` §3 dengan dua tambahan: `wildcard` (boolean) dan `delivery_id` (string, id baris outbox).
+`delivery_id` juga dikirim sebagai header `X-Sanji-Delivery-Id` dan sama pada setiap percobaan ulang, jadi penerima bisa membuang duplikat (ulangan, atau kirim ulang setelah proses mati di tengah percobaan).
+Bila respons bukan 2xx, log memuat sampai 300 karakter awal body respons (satu baris, karakter kontrol dibuang).
 `content` adalah teks polos maksimal 2000 karakter, `created_at` memakai zona Asia/Jakarta (`+07:00`), dan `url` adalah link absolut ke pesan atau `#tasks/<id>`.
 Satu event dikirim sekali. Card memakai id notifikasinya, jadi dua catatan yang me-mention anggota itu di satu card adalah dua event.
 

@@ -164,11 +164,67 @@ class DeliveryTest(ActivityWebhookTestCase):
         self.assertEqual(request.headers["Authorization"], AUTH_VALUE)
         self.assertEqual(request.headers["Content-Type"], "application/json")
         assert request.body is not None
-        self.assertEqual(orjson.loads(request.body), delivery.payload)
+        self.assertEqual(
+            orjson.loads(request.body), {**delivery.payload, "delivery_id": str(delivery.id)}
+        )
         self.assertEqual(delivery.status, ActivityWebhookDelivery.SENT)
         self.assertEqual(delivery.attempts, 1)
         self.assertEqual(delivery.last_status_code, 200)
         self.assertEqual(delivery.last_error, "")
+
+    @responses.activate
+    def test_the_delivery_id_is_the_same_on_every_try_and_differs_between_deliveries(self) -> None:
+        responses.add(responses.POST, WEBHOOK_URL, status=500)
+        responses.add(responses.POST, WEBHOOK_URL, status=500)
+        responses.add(responses.POST, WEBHOOK_URL, json={"success": True})
+
+        with time_machine.travel(START, tick=False) as traveler:
+            first = self.queue("m1")
+            traveler.move_to(START + RETRY_DELAYS[0])
+            send_due_deliveries()
+            second = self.queue("m2")
+
+        self.assert_length(responses.calls, 3)
+        first_tries = [
+            call.request
+            for call in responses.calls
+            if call.request.headers["X-Sanji-Delivery-Id"] == str(first.id)
+        ]
+        self.assert_length(first_tries, 2)
+        for request in first_tries:
+            assert request.body is not None
+            self.assertEqual(orjson.loads(request.body)["delivery_id"], str(first.id))
+        self.assertNotEqual(first.id, second.id)
+        self.assertEqual(responses.calls[2].request.headers["X-Sanji-Delivery-Id"], str(second.id))
+
+    @responses.activate
+    def test_a_refusal_is_logged_with_the_start_of_the_answer_on_one_line(self) -> None:
+        responses.add(
+            responses.POST,
+            WEBHOOK_URL,
+            status=400,
+            body="bad\r\nrequest\x00\x1b[31m " + "x" * 400,
+        )
+
+        with self.assertLogs("zerver.lib.activity_webhook", level="WARNING") as logs:
+            delivery = self.queue()
+
+        [line] = logs.output
+        self.assertIn(
+            f"delivery {delivery.id} (mention) failed on try 1 of 4: HTTP 400 - bad", line
+        )
+        self.assertNotIn("\n", line)
+        self.assertEqual(line.split("HTTP 400 - ")[1], ("bad request [31m " + "x" * 400)[:300])
+        self.assertEqual(delivery.last_error, "HTTP 400")
+
+    @responses.activate
+    def test_a_refusal_with_no_body_is_logged_without_a_dangling_dash(self) -> None:
+        responses.add(responses.POST, WEBHOOK_URL, status=400)
+
+        with self.assertLogs("zerver.lib.activity_webhook", level="WARNING") as logs:
+            self.queue()
+
+        self.assertTrue(logs.output[0].endswith("failed on try 1 of 4: HTTP 400"))
 
     @responses.activate
     def test_the_same_thing_queued_again_makes_no_second_delivery(self) -> None:
@@ -448,6 +504,22 @@ class SecretTest(ActivityWebhookTestCase):
         self.assert_secret_absent("\n".join(message.content for message in self.failure_notices()))
 
     @responses.activate
+    def test_a_receiver_that_echoes_the_header_does_not_put_it_in_the_log(self) -> None:
+        responses.add(
+            responses.POST, WEBHOOK_URL, status=400, body=f'{{"error": "bad header {AUTH_VALUE}"}}'
+        )
+
+        with self.assertLogs("zerver.lib.activity_webhook", level="INFO") as logs:
+            delivery = self.queue()
+
+        self.assertIn("[redacted]", "\n".join(logs.output))
+        self.assert_secret_absent("\n".join(logs.output))
+        self.assert_secret_absent(
+            json.dumps(list(ActivityWebhookDelivery.objects.values()), default=str)
+        )
+        self.assert_secret_absent(delivery.last_error)
+
+    @responses.activate
     def test_the_secret_is_read_at_send_time_and_never_stored(self) -> None:
         responses.add(responses.POST, WEBHOOK_URL, json={"success": True})
         with open(self.auth_path, "w") as auth_file:
@@ -506,6 +578,7 @@ class MessageActivityTest(WebhookEndpointTestCase):
         )
 
         [payload] = self.posted()
+        [delivery] = self.deliveries()
         message = Message.objects.get(id=message_id)
         self.assertEqual(
             payload,
@@ -524,6 +597,7 @@ class MessageActivityTest(WebhookEndpointTestCase):
                 .replace(microsecond=0)
                 .isoformat(),
                 "wildcard": False,
+                "delivery_id": str(delivery.id),
             },
         )
         self.assertTrue(payload["created_at"].endswith("+07:00"))
@@ -789,6 +863,7 @@ class CardActivityTest(WebhookEndpointTestCase):
         task = self.create_card(self.user)
 
         [payload] = self.posted()
+        [delivery] = self.deliveries()
         notification = TaskNotification.objects.get(task=task)
         self.assertEqual(
             payload,
@@ -807,9 +882,9 @@ class CardActivityTest(WebhookEndpointTestCase):
                 .replace(microsecond=0)
                 .isoformat(),
                 "wildcard": False,
+                "delivery_id": str(delivery.id),
             },
         )
-        [delivery] = self.deliveries()
         self.assertEqual(delivery.task_id, task.id)
         self.assertIsNone(delivery.message_id)
         self.assertEqual(delivery.status, ActivityWebhookDelivery.SENT)

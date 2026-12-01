@@ -27,7 +27,7 @@ from zerver.lib.exceptions import JsonableError
 from zerver.lib.message import access_message
 from zerver.lib.request import RequestNotes
 from zerver.lib.tasks import access_task_by_id
-from zerver.models import UserProfile
+from zerver.models import TaskNote, UserProfile
 from zerver.views import message_flags, needs, reactions, streams, tasks, upload, users
 from zerver.views.message_edit import update_message_backend
 from zerver.views.message_fetch import get_messages_backend
@@ -186,6 +186,16 @@ class TaskId(Arguments):
     task_id: PositiveId
 
 
+class TaskNoteArguments(Arguments):
+    task_id: PositiveId
+    content: Annotated[
+        str,
+        StringConstraints(
+            min_length=1, max_length=TaskNote.MAX_CONTENT_LENGTH, strip_whitespace=True
+        ),
+    ]
+
+
 class Members(Arguments):
     query: Annotated[str, StringConstraints(max_length=100)] = ""
     limit: Annotated[int, Field(ge=1, le=100)] = 30
@@ -260,6 +270,11 @@ TOOLS: dict[str, tuple[type[Arguments], str, bool]] = {
         "List the Needs you items of this account. Approvals and agent questions are answered in the app, and a reply item ends when its topic is read.",
         False,
     ),
+    "list_task_notes": (
+        TaskId,
+        "List the notes on a task that your account can access, oldest first. Notes hold progress updates, so the task body can stay a description.",
+        False,
+    ),
     "send_message": (
         Send,
         "Send a channel message as the approved account. Use mention_user_ids to notify members. Content supports workspace Markdown.",
@@ -322,6 +337,11 @@ TOOLS: dict[str, tuple[type[Arguments], str, bool]] = {
         "Update an accessible task as the account that approved this connection.",
         True,
     ),
+    "add_task_note": (
+        TaskNoteArguments,
+        "Add a note to an accessible task as the account that approved this connection. Use it for progress updates instead of editing the task body. Content supports workspace Markdown, and mentions notify members who can see the task.",
+        True,
+    ),
 }
 
 
@@ -331,7 +351,7 @@ DESTRUCTIVE_TOOLS = frozenset({"delete_task", "edit_message"})
 # Calling these again with the same arguments makes one more message, file
 # or card. The rest end in the same state however often they run.
 NON_IDEMPOTENT_TOOLS = frozenset(
-    {"send_message", "send_direct_message", "upload_file", "create_task"}
+    {"send_message", "send_direct_message", "upload_file", "create_task", "add_task_note"}
 )
 
 
@@ -502,15 +522,82 @@ def png_is_complete(raw: bytes) -> bool:
     return False
 
 
+def jpeg_is_complete(raw: bytes) -> bool:
+    """Walk the segments to the end-of-image marker. Bytes after it, such as
+    the video of a motion photo, are not part of the image. A marker inside
+    an embedded thumbnail does not count, because it sits in a segment."""
+    if not raw.startswith(b"\xff\xd8"):
+        return False
+    offset = 2
+    while offset + 2 <= len(raw):
+        if raw[offset] != 0xFF:
+            return False
+        marker = raw[offset + 1]
+        if marker == 0xFF:
+            offset += 1
+            continue
+        if marker == 0xD9:
+            return True
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            offset += 2
+            continue
+        if offset + 4 > len(raw):
+            return False
+        offset += 2 + int.from_bytes(raw[offset + 2 : offset + 4], "big")
+        if marker != 0xDA:
+            continue
+        # Entropy-coded data runs until the next marker that is not a
+        # restart or a stuffed 0xFF.
+        while offset + 2 <= len(raw) and not (
+            raw[offset] == 0xFF and raw[offset + 1] != 0x00 and not 0xD0 <= raw[offset + 1] <= 0xD7
+        ):
+            offset += 1
+    return False
+
+
+def skip_gif_sub_blocks(raw: bytes, offset: int) -> int | None:
+    while offset < len(raw):
+        size = raw[offset]
+        offset += 1 + size
+        if size == 0:
+            return offset
+    return None
+
+
+def gif_is_complete(raw: bytes) -> bool:
+    """Walk the blocks to the trailer. Bytes after it are not part of the image."""
+    if not raw.startswith((b"GIF87a", b"GIF89a")) or len(raw) < 13:
+        return False
+    offset = 13 + (3 << ((raw[10] & 0x07) + 1) if raw[10] & 0x80 else 0)
+    while offset < len(raw):
+        match raw[offset]:
+            case 0x3B:
+                return True
+            case 0x21:
+                next_offset = skip_gif_sub_blocks(raw, offset + 2)
+            case 0x2C:
+                if offset + 10 > len(raw):
+                    return False
+                flags = raw[offset + 9]
+                table_size = 3 << ((flags & 0x07) + 1) if flags & 0x80 else 0
+                next_offset = skip_gif_sub_blocks(raw, offset + 10 + table_size + 1)
+            case _:
+                return False
+        if next_offset is None:
+            return False
+        offset = next_offset
+    return False
+
+
 def image_is_complete(raw: bytes, content_type: str) -> bool | None:
     """Whether a file of this type ends where its format says; None if the type is not checked."""
     match content_type.lower():
         case "image/png":
             return png_is_complete(raw)
         case "image/jpeg" | "image/jpg":
-            return raw.startswith(b"\xff\xd8") and raw.rstrip(b"\x00").endswith(b"\xff\xd9")
+            return jpeg_is_complete(raw)
         case "image/gif":
-            return raw.startswith((b"GIF87a", b"GIF89a")) and raw.endswith(b";")
+            return gif_is_complete(raw)
         case "image/webp":
             return (
                 raw[:4] == b"RIFF"
@@ -785,6 +872,16 @@ def execute_tool(
             "filename": result["filename"],
             "markdown": f"[{result['filename']}]({result['url']})",
         }
+    if name == "list_task_notes":
+        return _view(request, user, tasks.get_task_notes, {}, task_id=args["task_id"])
+    if name == "add_task_note":
+        return _view(
+            request,
+            user,
+            tasks.add_task_note,
+            {"content": args["content"]},
+            task_id=args["task_id"],
+        )
     if name == "delete_task":
         return _view(request, user, tasks.delete_task, {}, task_id=args["task_id"])
     if name == "create_task":
