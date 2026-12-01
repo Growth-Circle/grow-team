@@ -56,6 +56,7 @@ Akun atau workspace yang dinonaktifkan tidak dapat menggunakan token.
 | `get_me` | Baca profil akun pemilik koneksi | Baca |
 | `get_direct_messages` | Baca pesan langsung dengan satu atau beberapa anggota | Baca |
 | `get_needs` | Daftar item Perlu kamu milik akun; persetujuan dan pertanyaan agen tetap dijawab di aplikasi | Baca |
+| `list_task_notes` | Baca catatan pada tugas yang dapat diakses, dari yang terlama | Baca |
 | `send_message` | Kirim pesan ke channel, dengan mention opsional | Tulis |
 | `send_direct_message` | Kirim pesan langsung ke satu atau beberapa anggota | Tulis |
 | `edit_message` | Ubah isi pesan yang dikirim akun pemilik koneksi | Tulis |
@@ -70,6 +71,7 @@ Akun atau workspace yang dinonaktifkan tidak dapat menggunakan token.
 | `delete_task` | Hapus tugas yang dapat diubah akun | Tulis |
 | `create_task` | Buat tugas | Tulis |
 | `update_task` | Ubah tugas yang dapat diakses | Tulis |
+| `add_task_note` | Tambah catatan pada tugas yang dapat diakses, dengan hak akses yang sama seperti catatan di web | Tulis |
 
 Metadata OAuth tersedia di `/.well-known/oauth-protected-resource/mcp` dan `/.well-known/oauth-authorization-server`.
 Server mendukung registrasi dinamis untuk klien OAuth publik.
@@ -86,7 +88,8 @@ Panduan ChatGPT: [koneksi MCP](https://developers.openai.com/plugins/build/app-q
 Tool baca `get_messages`, `get_direct_messages`, dan `fetch` menandai pesan yang mereka kembalikan sebagai sudah dibaca, hanya bila koneksi punya akses tulis dan tool `mark_read` bernilai Auto, dan kecuali argumen `mark_read` bernilai `false`. Persetujuan dan pertanyaan agen tetap dijawab di aplikasi.
 Gunakan `mention_user_ids` untuk mention anggota pada tool pengiriman pesan.
 Gunakan `recipient_user_ids` untuk penerima pesan langsung. Cari ID melalui `list_users`.
-Gunakan `upload_file` untuk mengunggah gambar atau file, lalu tempel `markdown` hasilnya ke isi pesan. Gambar tampil langsung di pesan.
+Gunakan `upload_file` untuk mengunggah gambar atau file, lalu tempel `markdown` hasilnya ke isi pesan. Gambar tampil langsung di pesan. File JPEG dan GIF yang punya byte tambahan setelah gambar, seperti foto bergerak, diterima; gambar yang terpotong ditolak.
+Gunakan `add_task_note` untuk laporan perkembangan pada kartu, jangan menulis "Update ..." ke isi kartu lewat `update_task`. Isi kartu tetap berupa deskripsi; `list_task_notes` membaca catatan yang sudah ada. Tugas yang tidak dapat dilihat akun menghasilkan kesalahan yang sama dengan tugas yang tidak ada.
 Isi pesan mendukung Markdown workspace. Mention dikirim sebagai notifikasi anggota.
 
 ## Identitas konektor

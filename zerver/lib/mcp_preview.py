@@ -117,6 +117,9 @@ def build_preview(user: UserProfile, tool_name: str, args: dict[str, object]) ->
     elif tool_name == "update_task":
         target = _target("task", _task_name(user, cast(int, args["task_id"])))
         content = _task_changes(user, args)
+    elif tool_name == "add_task_note":
+        target = _target("task", _task_name(user, cast(int, args["task_id"])))
+        content = cast(str, args["content"])
     elif tool_name == "create_task":
         target = _target("column", _column_name(user, cast(int, args["column_id"])))
         content = "\n".join(
